@@ -1,0 +1,30 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+
+# Local environment & personal launcher scripts
+.env
+.env.*
+*.bat
+
+# Personal audio files & temporary render artifacts
+music_library/*
+!music_library/.gitkeep
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.opus
+*.part
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
