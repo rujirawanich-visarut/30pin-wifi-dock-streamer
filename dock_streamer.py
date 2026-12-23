@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
 """
-30-Pin Wi-Fi Dock Streamer — Legacy iOS Audio Bridge (Lumei Sound Deck)
-Single-file FastAPI server turning an iPhone 4s (iOS 7.1.2+) and classic 30-pin speaker docks
-into a zero-hardware, zero-jailbreak, bit-perfect Wi-Fi audio streamer.
-
-Endpoints:
+30-Pin Wi-Fi Dock Streamer (Legacy iOS Audio Bridge)
+Single-file FastAPI server providing:
   - GET  /player              : Strict ES5 + Legacy CSS audio receiver for iOS 7.1.2 Safari
-  - GET  /remote              : Modern Responsive Dark UI remote control + Lumei DJ Console
-  - GET  /api/state           : Live playback state, queue, telemetry, and server readiness (no-cache)
-  - POST /api/command         : Playback, queue, seek, shuffle, and repeat control commands
+  - GET  /remote              : Modern Responsive Dark UI remote control
+  - GET  /api/state           : Current playback state, queue, and track_version_id (no-cache)
+  - POST /api/command         : Playback & queue control commands
   - GET  /api/search          : YouTube search (ytsearch8:) or direct URL inspection via yt-dlp
   - GET  /api/library         : Local lossless audio scanner (MUSIC_LIBRARY_DIR)
-  - GET  /api/recs/*          : Lumei DJ Console (LLM-Compiled Edge Heuristics + YouTube Innertube)
-  - POST /api/save_current    : One-tap save current WAV track to local music library
   - GET  /stream/current.wav  : Finite 16-bit/44.1kHz WAV PCM stream with HTTP 206 Partial Content
-  - GET  /stream/current.mp3  : Auto-fallback chunked 320kbps CBR MP3 stream (>600 MB or Live)
-  - GET  /stream/silence.wav  : Minimal 100ms silent WAV for iOS 7 Safari audio-gesture unlock
+  - GET  /stream/hls/{sid}/*  : Apple Native HLS v3 (AAC 256kbps MPEG-TS) for >600MB & Live Streams
+  - GET  /stream/silence.wav  : Minimal silent WAV for iOS 7 Safari audio-gesture unlock
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
+import ctypes
 import io
 import json
 import logging
@@ -62,12 +59,15 @@ SILENCE_WAV_PATH = TEMP_WAV_DIR / "silence.wav"
 SUPPORTED_AUDIO_EXTENSIONS = {".flac", ".wav", ".m4a", ".mp3"}
 STREAM_CHUNK_SIZE = 32768  # 32 KB buffer for subprocess pipes
 WAV_BYTES_PER_SEC = 176400  # 16-bit (2 bytes) * 2 channels * 44100 Hz
-WAV_SIZE_THRESHOLD_BYTES = 600 * 1_000_000  # 600 MB (~56.7 minutes) -> > 600 MB uses MP3-320 live stream
+WAV_SIZE_THRESHOLD_BYTES = 600 * 1_000_000  # 600 MB (~56.7 minutes) -> > 600 MB uses HLS-AAC stream
 MP3_BITRATE = "320k"
+MAX_PREBUFFER_TRACKS = 5  # Rolling background pre-buffer depth for upcoming queue tracks
+MAX_PREBUFFER_BYTES = 1_500_000_000  # 1.5 GB total safety cap for queued pre-buffered WAVs
+OFFLINE_AUTOCLEAR_SEC = 180.0  # Auto-clear queue & Temp (keep silence.wav only) if all clients offline >= 3 min
 
 
-def _build_silent_wav_bytes(duration_ms: int = 100) -> bytes:
-    """Build a valid 16-bit / 44.1kHz stereo PCM silent WAV for iOS 7 audio unlock."""
+def _build_silent_wav_bytes(duration_ms: int = 2000) -> bytes:
+    """Build a valid 16-bit / 44.1kHz stereo PCM silent WAV for iOS 7 audio unlock & buffering keep-alive."""
     buf = io.BytesIO()
     num_frames = int(44100 * (duration_ms / 1000.0))
     with wave.open(buf, "wb") as wf:
@@ -78,7 +78,7 @@ def _build_silent_wav_bytes(duration_ms: int = 100) -> bytes:
     return buf.getvalue()
 
 
-SILENT_WAV_BYTES = _build_silent_wav_bytes(100)
+SILENT_WAV_BYTES = _build_silent_wav_bytes(2000)
 
 NO_CACHE_HEADERS = {
     "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -235,18 +235,36 @@ def _safe_unlink(path: Optional[Path]) -> None:
         pass
 
 
-def _cleanup_old_wav_files(keep_paths: Optional[set] = None) -> None:
-    """Keep at most 2 temp audio files (current + next) plus silence.wav."""
+def _cleanup_old_wav_files(
+    keep_paths: Optional[set] = None,
+    keep_prefixes: Optional[set] = None,
+) -> None:
+    """Clean Temp cache safely without ever deleting silence.wav or in-flight job files."""
     if not TEMP_WAV_DIR.exists():
         return
-    keep_resolved = {p.resolve() for p in (keep_paths or set()) if p is not None}
-    for pattern in ("current_*.wav*", "next_*.wav*", "track_*.wav*", "raw_*"):
-        for entry in TEMP_WAV_DIR.glob(pattern):
+    keep_resolved = {SILENCE_WAV_PATH.resolve()}
+    for p in (keep_paths or set()):
+        if p is not None:
             try:
-                if entry.resolve() in keep_resolved:
-                    continue
+                keep_resolved.add(p.resolve())
             except OSError:
                 pass
+    active_prefixes = tuple(p for p in (keep_prefixes or set()) if p)
+
+    for entry in list(TEMP_WAV_DIR.iterdir()):
+        try:
+            resolved = entry.resolve()
+        except OSError:
+            continue
+        if resolved in keep_resolved:
+            continue
+        if active_prefixes and entry.name.startswith(active_prefixes):
+            continue
+        if entry.is_dir():
+            if entry.name.startswith("hls_"):
+                shutil.rmtree(entry, ignore_errors=True)
+            continue
+        if entry.name.startswith(("current_", "next_", "queued_", "track_", "raw_")):
             _safe_unlink(entry)
 
 
@@ -282,7 +300,7 @@ def probe_track_stream_mode(track: Dict[str, Any]) -> Dict[str, Any]:
     dur_str = (track.get("duration") or "").strip()
 
     if "live" in dur_str.lower() and not re.search(r"\d+:\d{2}", dur_str):
-        return {"stream_mode": "MP3-320", "duration_sec": None, "is_live": True, "estimated_wav_bytes": None}
+        return {"stream_mode": "HLS-AAC", "duration_sec": None, "is_live": True, "estimated_wav_bytes": None}
 
     duration_sec = parse_duration_seconds(dur_str)
     is_live = False
@@ -317,7 +335,7 @@ def probe_track_stream_mode(track: Dict[str, Any]) -> Dict[str, Any]:
 
         if duration_sec is not None:
             est_bytes = int(duration_sec * WAV_BYTES_PER_SEC)
-            mode = "MP3-320" if est_bytes > WAV_SIZE_THRESHOLD_BYTES else "WAV"
+            mode = "HLS-AAC" if est_bytes > WAV_SIZE_THRESHOLD_BYTES else "WAV"
             return {"stream_mode": mode, "duration_sec": duration_sec, "is_live": False, "estimated_wav_bytes": est_bytes}
         return {"stream_mode": "WAV", "duration_sec": None, "is_live": False, "estimated_wav_bytes": None}
 
@@ -362,13 +380,207 @@ def probe_track_stream_mode(track: Dict[str, Any]) -> Dict[str, Any]:
                     logger.warning("yt-dlp metadata probe warning for %s: %s", target, exc)
 
         if is_live or duration_sec is None:
-            return {"stream_mode": "MP3-320", "duration_sec": duration_sec, "is_live": True, "estimated_wav_bytes": None}
+            return {"stream_mode": "HLS-AAC", "duration_sec": duration_sec, "is_live": True, "estimated_wav_bytes": None}
 
         est_bytes = int(duration_sec * WAV_BYTES_PER_SEC)
-        mode = "MP3-320" if est_bytes > WAV_SIZE_THRESHOLD_BYTES else "WAV"
+        mode = "HLS-AAC" if est_bytes > WAV_SIZE_THRESHOLD_BYTES else "WAV"
         return {"stream_mode": mode, "duration_sec": duration_sec, "is_live": False, "estimated_wav_bytes": est_bytes}
 
     return {"stream_mode": "WAV", "duration_sec": duration_sec, "is_live": False, "estimated_wav_bytes": None}
+
+
+class HlsStreamJob:
+    """
+    Apple Native HLS (v3 MPEG-TS + AAC 256kbps) streamer for >600MB tracks & 24/7 Live Streams.
+    100% natively supported by iOS 7.1.2 Safari AppleCoreMedia without HTTP 206 rejection!
+    """
+
+    def __init__(self, session_id: str, track: Dict[str, Any], is_live: bool = False) -> None:
+        self.session_id = session_id
+        self.track = track
+        self.is_live = is_live
+        self.hls_dir = TEMP_WAV_DIR / f"hls_{session_id}"
+        self.playlist_path = self.hls_dir / "index.m3u8"
+        self.yt_proc: Optional[subprocess.Popen] = None
+        self.ffmpeg_proc: Optional[subprocess.Popen] = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def start(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("ffmpeg is not installed or not in PATH.")
+
+        self.hls_dir.mkdir(parents=True, exist_ok=True)
+        popen_extra = _popen_group_kwargs()
+        source = self.track["source"]
+        target = self.track["target"]
+        seg_pattern = str(self.hls_dir / "seg_%05d.ts")
+
+        hls_output_args = [
+            "-vn",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "256k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-f",
+            "hls",
+            "-hls_time",
+            "4",
+        ]
+        if self.is_live:
+            hls_output_args.extend(["-hls_list_size", "8", "-hls_flags", "delete_segments"])
+        else:
+            hls_output_args.extend(["-hls_playlist_type", "event"])
+        hls_output_args.extend(["-hls_segment_filename", seg_pattern, str(self.playlist_path)])
+
+        if source == "local":
+            audio_path = resolve_local_audio_path(target)
+            ffmpeg_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(audio_path),
+            ] + hls_output_args
+            ff_proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                **popen_extra,
+            )
+            with self._lock:
+                if self._closed:
+                    kill_process_tree(ff_proc)
+                    return
+                self.ffmpeg_proc = ff_proc
+            logger.info("Started HLS-AAC (local): %s (PID %s)", audio_path.name, ff_proc.pid)
+
+        elif source == "youtube":
+            yt_dlp_bin = shutil.which("yt-dlp")
+            if not yt_dlp_bin:
+                raise RuntimeError("yt-dlp is not installed or not in PATH.")
+            safe_url = validate_youtube_url(target)
+
+            # Prefer WebM/Opus (always streamable over pipe:0 with header at start of file!)
+            yt_cmd = _yt_dlp_base_args(yt_dlp_bin) + [
+                "-f",
+                "bestaudio[ext=webm]/bestaudio/best",
+                "--no-playlist",
+                "--no-part",
+                "--retries",
+                "3",
+                "--fragment-retries",
+                "3",
+                "--no-warnings",
+                "-o",
+                "-",
+                "--",
+                safe_url,
+            ]
+            yt_proc = subprocess.Popen(
+                yt_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=STREAM_CHUNK_SIZE,
+                **popen_extra,
+            )
+            ffmpeg_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+            ] + hls_output_args
+            ff_proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=yt_proc.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                **popen_extra,
+            )
+            if yt_proc.stdout is not None:
+                yt_proc.stdout.close()
+            with self._lock:
+                if self._closed:
+                    kill_process_tree(ff_proc)
+                    kill_process_tree(yt_proc)
+                    return
+                self.yt_proc = yt_proc
+                self.ffmpeg_proc = ff_proc
+            logger.info(
+                "Started HLS-AAC (YouTube, live=%s): %s (yt-dlp PID %s -> ffmpeg PID %s)",
+                self.is_live,
+                self.track["title"],
+                yt_proc.pid,
+                ff_proc.pid,
+            )
+        else:
+            raise ValueError(f"Unsupported track source: {source}")
+
+    def wait_until_ready(self, timeout: float = 25.0) -> bool:
+        """Wait until index.m3u8 and the first .ts segment are written and non-empty."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.is_closed():
+                return False
+            if self.playlist_path.is_file():
+                try:
+                    m3u8_txt = self.playlist_path.read_text(encoding="utf-8", errors="ignore")
+                    if "seg_" in m3u8_txt:
+                        segs = [s for s in self.hls_dir.glob("seg_*.ts") if s.is_file() and s.stat().st_size > 0]
+                        if segs:
+                            return True
+                except OSError:
+                    pass
+            with self._lock:
+                ff_p = self.ffmpeg_proc
+                yt_p = self.yt_proc
+            if ff_p is not None and ff_p.poll() is not None:
+                # ffmpeg exited early; collect stderr for clear diagnostics
+                ff_err = ""
+                yt_err = ""
+                if ff_p.stderr is not None:
+                    try:
+                        ff_err = ff_p.stderr.read().decode("utf-8", "replace").strip()
+                    except OSError:
+                        pass
+                if yt_p is not None and yt_p.stderr is not None:
+                    try:
+                        yt_err = yt_p.stderr.read().decode("utf-8", "replace").strip()
+                    except OSError:
+                        pass
+                detail = (yt_err or ff_err or "ffmpeg exited before producing HLS segments")[-300:]
+                raise RuntimeError(f"HLS stream failed: {detail}")
+            time.sleep(0.15)
+        raise RuntimeError("HLS stream timed out waiting for first audio segment.")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            ff_p = self.ffmpeg_proc
+            yt_p = self.yt_proc
+            self.ffmpeg_proc = None
+            self.yt_proc = None
+        kill_process_tree(ff_p)
+        kill_process_tree(yt_p)
+        shutil.rmtree(self.hls_dir, ignore_errors=True)
 
 
 class LiveMp3Pipeline:
@@ -761,20 +973,26 @@ class DockStateManager:
         self.updated_at: float = time.time()
         self._ffmpeg_ok: bool = bool(shutil.which("ffmpeg"))
         self._yt_dlp_ok: bool = bool(shutil.which("yt-dlp"))
-        self._node_ok: bool = bool(shutil.which("node"))
+        self._player_last_seen: Optional[float] = None
+        self._player_armed: bool = False
+        self._remote_last_seen: Optional[float] = None
+        self._any_client_ever_seen: bool = False
 
         # Current track workers / buffers
         self._render_seq: int = 0
         self._active_job: Optional[WavRenderJob] = None
         self._ready_wav_path: Optional[Path] = None
+        self._active_hls: Optional[HlsStreamJob] = None
         self._live_mp3_pipeline: Optional[LiveMp3Pipeline] = None
 
-        # Next track double-buffer pre-render state
-        self._next_seq: int = 0
-        self._next_job: Optional[WavRenderJob] = None
-        self._next_track_id: Optional[str] = None
-        self._next_wav_path: Optional[Path] = None
-        self._next_status: str = "idle"  # "idle" | "buffering" | "ready" | "mp3_live"
+        # Rolling multi-track sequential queue pre-buffer state (up to MAX_PREBUFFER_TRACKS)
+        self._prebuffer_seq: int = 0
+        self._prebuffer_wavs: Dict[str, Path] = {}
+        self._prebuffer_modes: Dict[str, str] = {}  # track_id -> "buffering" | "ready" | "mp3_live" | "failed"
+        self._prebuffer_track_events: Dict[str, threading.Event] = {}
+        self._prebuffer_active_track_id: Optional[str] = None
+        self._prebuffer_active_job: Optional[WavRenderJob] = None
+        self._prebuffer_worker_alive: bool = False
 
         # Layer 3: Server-Side WAV Precision Duration Watchdog (pause-aware)
         self._track_duration_sec: float = 0.0
@@ -785,17 +1003,34 @@ class DockStateManager:
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
 
+    def _get_track_buffer_status_locked(self, track_id: str) -> str:
+        wav_path = self._prebuffer_wavs.get(track_id)
+        if wav_path is not None and wav_path.is_file():
+            return "ready"
+        mode = self._prebuffer_modes.get(track_id)
+        if mode == "buffering" and self._prebuffer_active_track_id == track_id:
+            return "buffering"
+        if mode == "mp3_live":
+            return "mp3_live"
+        return "queued"
+
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
-            head_id = self.queue[0]["id"] if self.queue else None
-            next_ready = bool(
-                head_id is not None
-                and self._next_track_id == head_id
-                and self._next_status == "ready"
-                and self._next_wav_path is not None
-                and self._next_wav_path.is_file()
+            enriched_queue: List[Dict[str, Any]] = []
+            prebuffered_count = 0
+            for item in self.queue:
+                bstat = self._get_track_buffer_status_locked(item["id"])
+                if bstat == "ready":
+                    prebuffered_count += 1
+                enriched_queue.append({**item, "buffer_status": bstat})
+
+            head_status = enriched_queue[0]["buffer_status"] if enriched_queue else "idle"
+            next_ready = head_status == "ready"
+            next_status = head_status if head_status in ("ready", "buffering", "mp3_live") else "idle"
+            player_online = bool(
+                self._player_last_seen is not None and (time.time() - self._player_last_seen) <= 7.0
             )
-            next_status = self._next_status if (head_id is not None and self._next_track_id == head_id) else "idle"
+            player_armed = bool(player_online and self._player_armed)
             return {
                 "current_track": self.current_track,
                 "status": self.status,
@@ -804,10 +1039,11 @@ class DockStateManager:
                 "stream_url": self.stream_url if (self.current_track and self.status in ("playing", "paused")) else "",
                 "next_ready": next_ready,
                 "next_status": next_status,
+                "prebuffered_count": prebuffered_count,
                 "repeat_one": self.repeat_one,
                 "last_error": self.last_error,
-                "queue": list(self.queue),
-                "queue_length": len(self.queue),
+                "queue": enriched_queue,
+                "queue_length": len(enriched_queue),
                 "track_version_id": self.track_version_id,
                 "current_time": round(self.current_time, 2),
                 "duration": round(self.duration, 2),
@@ -816,9 +1052,21 @@ class DockStateManager:
                 "server_ready": bool(self._ffmpeg_ok and self._yt_dlp_ok),
                 "ffmpeg_ok": self._ffmpeg_ok,
                 "yt_dlp_ok": self._yt_dlp_ok,
-                "node_ok": self._node_ok,
+                "player_online": player_online,
+                "player_armed": player_armed,
                 "updated_at": int(self.updated_at * 1000),
             }
+
+    def record_player_heartbeat(self, armed: bool = False) -> None:
+        with self._lock:
+            self._player_last_seen = time.time()
+            self._player_armed = bool(armed)
+            self._any_client_ever_seen = True
+
+    def record_remote_heartbeat(self) -> None:
+        with self._lock:
+            self._remote_last_seen = time.time()
+            self._any_client_ever_seen = True
 
     def get_ready_wav_path(self) -> Optional[Path]:
         with self._lock:
@@ -918,18 +1166,34 @@ class DockStateManager:
             trigger_ver: Optional[int] = None
             elapsed_val = 0.0
             dur_val = 0.0
+            offline_autoclear = False
             with self._lock:
+                now = time.time()
                 if (
                     self.status == "playing"
                     and self.stream_mode == "WAV"
                     and self._track_duration_sec > 1.0
                     and self._playback_started_at is not None
                 ):
-                    elapsed_val = (time.time() - self._playback_started_at) - self._paused_total_sec
+                    elapsed_val = (now - self._playback_started_at) - self._paused_total_sec
                     dur_val = self._track_duration_sec
                     # 3.0s grace window so iPhone 4s Layers 1 & 2 get first crack at 0.0s–1.5s
                     if elapsed_val >= dur_val + 3.0:
                         trigger_ver = self.track_version_id
+
+                if self._any_client_ever_seen and (self.current_track is not None or self.queue or self._prebuffer_wavs):
+                    seen_times = [t for t in (self._player_last_seen, self._remote_last_seen) if t is not None]
+                    if seen_times and (now - max(seen_times)) >= OFFLINE_AUTOCLEAR_SEC:
+                        offline_autoclear = True
+
+            if offline_autoclear:
+                logger.info(
+                    "All clients offline for >= %.0fs — clearing queue and cleaning Temp cache to silence.wav only.",
+                    OFFLINE_AUTOCLEAR_SEC,
+                )
+                self.clear_all_to_silence()
+                continue
+
             if trigger_ver is not None:
                 logger.info(
                     "Layer-3 Server WAV Watchdog auto-advancing (ver=%s, elapsed=%.1fs / dur=%.1fs)",
@@ -939,13 +1203,41 @@ class DockStateManager:
                 )
                 self.handle_track_ended(trigger_ver)
 
-    def _keep_wav_set(self) -> set:
-        keep = set()
+    def _keep_entries_locked(self) -> tuple:
+        """Return (keep_paths, keep_prefixes) covering every active & pre-buffered file safely."""
+        keep_paths = {SILENCE_WAV_PATH}
+        keep_prefixes = set()
         if self._ready_wav_path is not None:
-            keep.add(self._ready_wav_path)
-        if self._next_wav_path is not None:
-            keep.add(self._next_wav_path)
-        return keep
+            keep_paths.add(self._ready_wav_path)
+        for p in self._prebuffer_wavs.values():
+            if p is not None:
+                keep_paths.add(p)
+        if self._active_hls is not None:
+            keep_paths.add(self._active_hls.hls_dir)
+        for job in (self._active_job, self._prebuffer_active_job):
+            if job is not None:
+                keep_paths.add(job.output_path)
+                keep_paths.add(job.part_path)
+                keep_prefixes.add(job.raw_prefix)
+        return keep_paths, keep_prefixes
+
+    def _cleanup_safe(self) -> None:
+        with self._lock:
+            keep_paths, keep_prefixes = self._keep_entries_locked()
+        _cleanup_old_wav_files(keep_paths=keep_paths, keep_prefixes=keep_prefixes)
+
+    def get_active_hls(self, session_id: str) -> Optional[HlsStreamJob]:
+        with self._lock:
+            if self._active_hls is not None and self._active_hls.session_id == session_id:
+                return self._active_hls
+            return None
+
+    def kill_active_hls(self) -> None:
+        with self._lock:
+            hls = self._active_hls
+            self._active_hls = None
+        if hls is not None:
+            hls.close()
 
     def _make_track_dict(self, payload: TrackPayload) -> Dict[str, Any]:
         if payload.source == "local":
@@ -982,17 +1274,57 @@ class DockStateManager:
         pipeline.close()
 
     def cancel_next_prebuffer(self) -> None:
+        """Cancel all background queue pre-buffering and delete queued temp WAV files."""
         with self._lock:
-            self._next_seq += 1
-            job = self._next_job
-            old_next_path = self._next_wav_path
-            self._next_job = None
-            self._next_track_id = None
-            self._next_wav_path = None
-            self._next_status = "idle"
+            self._prebuffer_seq += 1
+            job = self._prebuffer_active_job
+            self._prebuffer_active_job = None
+            self._prebuffer_active_track_id = None
+            old_paths = list(self._prebuffer_wavs.values())
+            self._prebuffer_wavs.clear()
+            self._prebuffer_modes.clear()
+            events = list(self._prebuffer_track_events.values())
+            self._prebuffer_track_events.clear()
+        for ev in events:
+            ev.set()
         if job is not None:
             job.cancel()
-        _safe_unlink(old_next_path)
+        for path in old_paths:
+            _safe_unlink(path)
+
+    def _prune_prebuffer_cache(self) -> None:
+        """Drop pre-buffered WAV files for tracks no longer in the queue (except active current handoff)."""
+        to_unlink: List[Path] = []
+        job_to_cancel: Optional[WavRenderJob] = None
+        event_to_release: Optional[threading.Event] = None
+        with self._lock:
+            valid_ids = {t["id"] for t in self.queue}
+            if self.current_track is not None and self.status == "buffering":
+                valid_ids.add(self.current_track["id"])
+
+            stale_ids = [tid for tid in list(self._prebuffer_wavs.keys()) if tid not in valid_ids]
+            for tid in stale_ids:
+                p = self._prebuffer_wavs.pop(tid, None)
+                if p is not None:
+                    to_unlink.append(p)
+                self._prebuffer_modes.pop(tid, None)
+
+            for tid in [tid for tid in list(self._prebuffer_modes.keys()) if tid not in valid_ids]:
+                self._prebuffer_modes.pop(tid, None)
+
+            if self._prebuffer_active_track_id is not None and self._prebuffer_active_track_id not in valid_ids:
+                self._prebuffer_seq += 1
+                job_to_cancel = self._prebuffer_active_job
+                self._prebuffer_active_job = None
+                event_to_release = self._prebuffer_track_events.pop(self._prebuffer_active_track_id, None)
+                self._prebuffer_active_track_id = None
+
+        if event_to_release is not None:
+            event_to_release.set()
+        if job_to_cancel is not None:
+            job_to_cancel.cancel()
+        for p in to_unlink:
+            _safe_unlink(p)
 
     def kill_active_stream(self) -> None:
         with self._lock:
@@ -1000,134 +1332,241 @@ class DockStateManager:
             self._active_job = None
         if job is not None:
             job.cancel()
+        self.kill_active_hls()
         self.kill_live_mp3()
+
+    def clear_all_to_silence(self) -> None:
+        """Clear queue & playback state and wipe Temp cache down to silence.wav only."""
+        self.kill_active_stream()
+        self.cancel_next_prebuffer()
+        with self._lock:
+            self._render_seq += 1
+            self.queue.clear()
+            self.current_track = None
+            self.status = "idle"
+            self.stream_url = ""
+            self.last_error = ""
+            self._ready_wav_path = None
+            self._reset_playback_timer_locked(None)
+            self.track_version_id += 1
+            self.updated_at = time.time()
+        _cleanup_old_wav_files(keep_paths=None, keep_prefixes=None)
 
     def shutdown_all(self) -> None:
         self._watchdog_stop.set()
-        self.kill_active_stream()
-        self.cancel_next_prebuffer()
-        _cleanup_old_wav_files(keep_paths=None)
+        self.clear_all_to_silence()
 
     def _sync_next_prebuffer(self) -> None:
-        """Ensure background pre-buffering matches queue[0] when current track is playing."""
+        """Ensure the rolling sequential queue pre-buffer worker is active when needed."""
+        self._prune_prebuffer_cache()
         with self._lock:
             if not self.queue or self.status not in ("playing", "paused"):
-                need_cancel = (
-                    self._next_job is not None
-                    or self._next_wav_path is not None
-                    or self._next_track_id is not None
-                )
-                if need_cancel:
-                    self.cancel_next_prebuffer()
                 return
-
-            head = self.queue[0]
-            if self._next_track_id == head["id"] and self._next_status in ("buffering", "ready", "mp3_live"):
+            if self._prebuffer_worker_alive:
                 return
+            self._prebuffer_worker_alive = True
 
-            self.cancel_next_prebuffer()
-            self._next_seq += 1
-            seq = self._next_seq
-            self._next_track_id = head["id"]
-            self._next_status = "buffering"
-            self.updated_at = time.time()
+        threading.Thread(target=self._prebuffer_queue_worker, daemon=True).start()
 
-        threading.Thread(target=self._prebuffer_next_worker, args=(seq, head), daemon=True).start()
+    def _total_prebuffer_bytes_locked(self) -> int:
+        total = 0
+        for p in list(self._prebuffer_wavs.values()):
+            if p is not None and p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
 
-    def _prebuffer_next_worker(self, seq: int, track: Dict[str, Any]) -> None:
-        probe = probe_track_stream_mode(track)
-        with self._lock:
-            if self._next_seq != seq or not self.queue or self.queue[0]["id"] != track["id"]:
-                return
-
-        if probe["stream_mode"] == "MP3-320":
-            logger.info("[next] Skipping disk pre-buffer (MP3-320 live stream): %s", track["title"])
-            with self._lock:
-                if self._next_seq == seq and self.queue and self.queue[0]["id"] == track["id"]:
-                    self._next_status = "mp3_live"
-                    self.updated_at = time.time()
-            return
-
-        out_path = TEMP_WAV_DIR / f"next_{track['id']}_{seq}.wav"
-        job = WavRenderJob(job_id=seq, track=track, output_path=out_path, role="next")
-        with self._lock:
-            if self._next_seq != seq or not self.queue or self.queue[0]["id"] != track["id"]:
-                return
-            self._next_job = job
-
+    def _prebuffer_queue_worker(self) -> None:
+        """Sequentially pre-buffer upcoming queue tracks (up to MAX_PREBUFFER_TRACKS & 1.5GB cap)."""
         try:
-            ready_path = job.run()
-        except Exception as exc:
-            if job.is_cancelled():
-                return
-            logger.warning("[next] Pre-buffer WAV failed for '%s': %s", track["title"], exc)
+            while not self._watchdog_stop.is_set():
+                target_track: Optional[Dict[str, Any]] = None
+                seq = 0
+                ev: Optional[threading.Event] = None
+
+                with self._lock:
+                    if not self.queue or self.status not in ("playing", "paused"):
+                        self._prebuffer_worker_alive = False
+                        return
+                    if self._total_prebuffer_bytes_locked() >= MAX_PREBUFFER_BYTES:
+                        self._prebuffer_worker_alive = False
+                        return
+
+                    for candidate in self.queue[:MAX_PREBUFFER_TRACKS]:
+                        tid = candidate["id"]
+                        existing_wav = self._prebuffer_wavs.get(tid)
+                        if existing_wav is not None and existing_wav.is_file():
+                            continue
+                        mode = self._prebuffer_modes.get(tid)
+                        if mode in ("mp3_live", "failed"):
+                            continue
+                        target_track = dict(candidate)
+                        self._prebuffer_seq += 1
+                        seq = self._prebuffer_seq
+                        self._prebuffer_active_track_id = tid
+                        self._prebuffer_modes[tid] = "buffering"
+                        ev = threading.Event()
+                        self._prebuffer_track_events[tid] = ev
+                        self.updated_at = time.time()
+                        break
+
+                    if target_track is None:
+                        self._prebuffer_worker_alive = False
+                        return
+
+                tid = target_track["id"]
+                try:
+                    probe = probe_track_stream_mode(target_track)
+                    with self._lock:
+                        still_needed = (
+                            self._prebuffer_seq == seq
+                            and (
+                                any(t["id"] == tid for t in self.queue)
+                                or (self.current_track is not None and self.current_track["id"] == tid)
+                            )
+                        )
+                        if not still_needed:
+                            continue
+
+                    if probe["stream_mode"] != "WAV":
+                        logger.info(
+                            "[queue] Skipping WAV disk pre-buffer (%s stream): %s",
+                            probe["stream_mode"],
+                            target_track["title"],
+                        )
+                        with self._lock:
+                            if self._prebuffer_seq == seq:
+                                self._prebuffer_modes[tid] = "mp3_live"
+                                self.updated_at = time.time()
+                        continue
+
+                    max_attempts = 2 if target_track["source"] == "youtube" else 1
+                    ready_path: Optional[Path] = None
+                    last_exc: Optional[Exception] = None
+
+                    for attempt in range(1, max_attempts + 1):
+                        out_path = TEMP_WAV_DIR / f"queued_{tid}_{seq}_{attempt}.wav"
+                        job = WavRenderJob(job_id=seq, track=target_track, output_path=out_path, role="queue")
+                        with self._lock:
+                            still_needed = (
+                                self._prebuffer_seq == seq
+                                and (
+                                    any(t["id"] == tid for t in self.queue)
+                                    or (self.current_track is not None and self.current_track["id"] == tid)
+                                )
+                            )
+                            if not still_needed:
+                                job = None
+                                break
+                            self._prebuffer_active_job = job
+
+                        try:
+                            ready_path = job.run()
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if job.is_cancelled():
+                                ready_path = None
+                                break
+                            if attempt < max_attempts:
+                                logger.warning(
+                                    "[queue] Pre-buffer attempt %d/%d failed for '%s': %s — retrying...",
+                                    attempt,
+                                    max_attempts,
+                                    target_track["title"],
+                                    exc,
+                                )
+                                time.sleep(0.8)
+
+                    with self._lock:
+                        self._prebuffer_active_job = None
+                        still_needed = (
+                            self._prebuffer_seq == seq
+                            and (
+                                any(t["id"] == tid for t in self.queue)
+                                or (self.current_track is not None and self.current_track["id"] == tid)
+                            )
+                        )
+                        if ready_path is not None and ready_path.is_file() and still_needed:
+                            self._prebuffer_wavs[tid] = ready_path
+                            self._prebuffer_modes[tid] = "ready"
+                            self.updated_at = time.time()
+                        else:
+                            if ready_path is not None:
+                                _safe_unlink(ready_path)
+                            if self._prebuffer_seq == seq and last_exc is not None:
+                                logger.warning(
+                                    "[queue] Pre-buffer WAV failed for '%s': %s",
+                                    target_track["title"],
+                                    last_exc,
+                                )
+                                self._prebuffer_modes[tid] = "failed"
+                                self.updated_at = time.time()
+
+                    self._cleanup_safe()
+                finally:
+                    with self._lock:
+                        if self._prebuffer_active_track_id == tid:
+                            self._prebuffer_active_track_id = None
+                            self._prebuffer_active_job = None
+                        done_ev = self._prebuffer_track_events.pop(tid, None)
+                    if done_ev is not None:
+                        done_ev.set()
+                    elif ev is not None:
+                        ev.set()
+        finally:
             with self._lock:
-                if self._next_seq == seq:
-                    self._next_job = None
-                    self._next_status = "idle"
-                    self._next_track_id = None
-                    self.updated_at = time.time()
-            return
+                self._prebuffer_worker_alive = False
 
-        with self._lock:
-            if job.is_cancelled() or self._next_seq != seq or not self.queue or self.queue[0]["id"] != track["id"]:
-                _safe_unlink(ready_path)
-                return
-            self._next_job = None
-            self._next_wav_path = ready_path
-            self._next_status = "ready"
-            self.updated_at = time.time()
-            keep = self._keep_wav_set()
+    def _promote_wav_locked(self, track: Dict[str, Any], src_path: Path) -> Path:
+        """Move a pre-buffered WAV into current_<id>_<seq>.wav and mark playing (caller holds lock)."""
+        self._render_seq += 1
+        seq = self._render_seq
+        target_current = TEMP_WAV_DIR / f"current_{track['id']}_{seq}.wav"
+        try:
+            os.replace(src_path, target_current)
+            promoted_path = target_current
+        except OSError:
+            promoted_path = src_path
 
-        _cleanup_old_wav_files(keep_paths=keep)
+        self.current_track = track
+        self.stream_mode = "WAV"
+        self.stream_url = "/stream/current.wav"
+        self._ready_wav_path = promoted_path
+        self.status = "playing"
+        self.last_error = ""
+        self.track_version_id += 1
+        self._reset_playback_timer_locked(promoted_path)
+        self.updated_at = time.time()
+        return promoted_path
 
     def _activate_track(self, track: Dict[str, Any]) -> None:
-        """Start playing a track — promoting pre-buffered next_<id>.wav in 0 seconds if ready!"""
-        promoted_path: Optional[Path] = None
-        with self._lock:
-            if (
-                self._next_track_id == track["id"]
-                and self._next_status == "ready"
-                and self._next_wav_path is not None
-                and self._next_wav_path.is_file()
-            ):
-                src_next = self._next_wav_path
-                self._next_seq += 1
-                self._next_job = None
-                self._next_track_id = None
-                self._next_wav_path = None
-                self._next_status = "idle"
-                self._render_seq += 1
-                seq = self._render_seq
-                target_current = TEMP_WAV_DIR / f"current_{track['id']}_{seq}.wav"
-                try:
-                    os.replace(src_next, target_current)
-                    promoted_path = target_current
-                except OSError:
-                    promoted_path = src_next
+        """Start playing a track — 0-second promotion if pre-buffered, or in-flight handoff if currently buffering!"""
+        tid = track["id"]
+        ready_src: Optional[Path] = None
+        in_flight_event: Optional[threading.Event] = None
 
-        if promoted_path is not None:
+        with self._lock:
+            cached = self._prebuffer_wavs.pop(tid, None)
+            self._prebuffer_modes.pop(tid, None)
+            if cached is not None and cached.is_file():
+                ready_src = cached
+            elif self._prebuffer_active_track_id == tid:
+                in_flight_event = self._prebuffer_track_events.get(tid)
+
+        # Path 1: Already pre-buffered -> 0-second promotion!
+        if ready_src is not None:
             self.kill_active_stream()
             with self._lock:
-                self.current_track = track
-                self.stream_mode = "WAV"
-                self.stream_url = "/stream/current.wav"
-                self._ready_wav_path = promoted_path
-                self.status = "playing"
-                self.last_error = ""
-                self.track_version_id += 1
-                self._reset_playback_timer_locked(promoted_path)
-                self.updated_at = time.time()
-                keep = self._keep_wav_set()
-            logger.info("0-Second Promotion from Pre-buffer: %s -> %s", track["title"], promoted_path.name)
-            _cleanup_old_wav_files(keep_paths=keep)
+                promoted_path = self._promote_wav_locked(track, ready_src)
+            logger.info("0-Second Promotion from Queue Pre-buffer: %s -> %s", track["title"], promoted_path.name)
+            self._cleanup_safe()
             self._sync_next_prebuffer()
             return
 
-        with self._lock:
-            if self._next_track_id == track["id"]:
-                self.cancel_next_prebuffer()
-
+        # Path 2/3: Kill previous current stream and enter buffering (adopting in-flight pre-buffer if active!)
         self.kill_active_stream()
         with self._lock:
             self._render_seq += 1
@@ -1141,51 +1580,150 @@ class DockStateManager:
             self._reset_playback_timer_locked(None)
             self.updated_at = time.time()
 
-        threading.Thread(target=self._prepare_current_worker, args=(seq, track), daemon=True).start()
+        threading.Thread(
+            target=self._prepare_current_worker,
+            args=(seq, track, in_flight_event),
+            daemon=True,
+        ).start()
 
-    def _prepare_current_worker(self, seq: int, track: Dict[str, Any]) -> None:
+    def _prepare_current_worker(
+        self,
+        seq: int,
+        track: Dict[str, Any],
+        wait_event: Optional[threading.Event] = None,
+    ) -> None:
+        tid = track["id"]
+
+        # In-flight handoff: if queue worker was already downloading this exact track, wait & adopt it!
+        if wait_event is not None:
+            logger.info("[current] Adopting in-flight pre-buffer for: %s", track["title"])
+            while not wait_event.wait(0.15):
+                with self._lock:
+                    if self._render_seq != seq:
+                        return
+            with self._lock:
+                if self._render_seq != seq:
+                    return
+                handed_off = self._prebuffer_wavs.pop(tid, None)
+                self._prebuffer_modes.pop(tid, None)
+                if handed_off is not None and handed_off.is_file():
+                    target_current = TEMP_WAV_DIR / f"current_{tid}_{seq}.wav"
+                    try:
+                        os.replace(handed_off, target_current)
+                        final_path = target_current
+                    except OSError:
+                        final_path = handed_off
+                    self._ready_wav_path = final_path
+                    self._active_job = None
+                    self.stream_mode = "WAV"
+                    self.stream_url = "/stream/current.wav"
+                    self.status = "playing"
+                    self.last_error = ""
+                    self.track_version_id += 1
+                    self._reset_playback_timer_locked(final_path)
+                    self.updated_at = time.time()
+                    promoted = True
+                else:
+                    promoted = False
+            if promoted:
+                logger.info("In-Flight Handoff Complete: %s", track["title"])
+                self._cleanup_safe()
+                self._sync_next_prebuffer()
+                return
+
         probe = probe_track_stream_mode(track)
         with self._lock:
             if self._render_seq != seq:
                 return
 
-        if probe["stream_mode"] == "MP3-320":
+        if probe["stream_mode"] == "HLS-AAC":
             est_mb = round((probe["estimated_wav_bytes"] or 0) / (1024 * 1024), 1)
             logger.info(
-                "Auto-Fallback -> MP3-320 Live Stream: %s (live=%s, est_wav=%.1f MB)",
+                "Auto-Fallback -> Apple Native HLS-AAC Stream: %s (live=%s, est_wav=%.1f MB)",
                 track["title"],
                 probe["is_live"],
                 est_mb,
             )
+            hls_job = HlsStreamJob(session_id=uuid.uuid4().hex[:12], track=track, is_live=bool(probe["is_live"]))
             with self._lock:
                 if self._render_seq != seq:
+                    hls_job.close()
                     return
-                self.stream_mode = "MP3-320"
-                self.stream_url = "/stream/current.mp3"
+                self._active_hls = hls_job
+
+            try:
+                hls_job.start()
+                ready = hls_job.wait_until_ready(timeout=25.0)
+                if not ready:
+                    hls_job.close()
+                    return
+            except Exception as exc:
+                hls_job.close()
+                if hls_job.is_closed():
+                    with self._lock:
+                        if self._render_seq != seq:
+                            return
+                logger.error("Failed to start HLS stream for '%s': %s", track["title"], exc)
+                with self._lock:
+                    if self._render_seq == seq:
+                        self.status = "error"
+                        self.stream_url = ""
+                        self.last_error = "Unable to start HLS stream (YouTube may be rate-limiting)."
+                        if self._active_hls is hls_job:
+                            self._active_hls = None
+                        self.updated_at = time.time()
+                return
+
+            with self._lock:
+                if self._render_seq != seq or hls_job.is_closed():
+                    hls_job.close()
+                    return
+                self.stream_mode = "HLS-AAC"
+                self.stream_url = f"/stream/hls/{hls_job.session_id}/index.m3u8"
                 self._ready_wav_path = None
                 self._reset_playback_timer_locked(None)
+                if probe.get("duration_sec"):
+                    self.duration = float(probe["duration_sec"])
                 self.status = "playing"
                 self.last_error = ""
                 self.track_version_id += 1
                 self.updated_at = time.time()
-                keep = self._keep_wav_set()
-            _cleanup_old_wav_files(keep_paths=keep)
+            self._cleanup_safe()
             self._sync_next_prebuffer()
             return
 
-        out_path = TEMP_WAV_DIR / f"current_{track['id']}_{seq}.wav"
-        job = WavRenderJob(job_id=seq, track=track, output_path=out_path, role="current")
-        with self._lock:
-            if self._render_seq != seq:
-                return
-            self._active_job = job
+        # WAV render with transparent 1x auto-retry for YouTube transient hiccups
+        max_attempts = 2 if track["source"] == "youtube" else 1
+        ready_path: Optional[Path] = None
+        last_exc: Optional[Exception] = None
 
-        try:
-            ready_path = job.run()
-        except Exception as exc:
-            if job.is_cancelled():
-                return
-            logger.error("Failed to render WAV for '%s': %s", track["title"], exc)
+        for attempt in range(1, max_attempts + 1):
+            out_path = TEMP_WAV_DIR / f"current_{tid}_{seq}_{attempt}.wav"
+            job = WavRenderJob(job_id=seq, track=track, output_path=out_path, role="current")
+            with self._lock:
+                if self._render_seq != seq:
+                    return
+                self._active_job = job
+
+            try:
+                ready_path = job.run()
+                break
+            except Exception as exc:
+                last_exc = exc
+                if job.is_cancelled():
+                    return
+                if attempt < max_attempts:
+                    logger.warning(
+                        "[current] WAV decode attempt %d/%d failed for '%s': %s — auto-retrying...",
+                        attempt,
+                        max_attempts,
+                        track["title"],
+                        exc,
+                    )
+                    time.sleep(0.8)
+
+        if ready_path is None:
+            logger.error("Failed to render WAV for '%s': %s", track["title"], last_exc)
             with self._lock:
                 if self._render_seq == seq:
                     self.status = "error"
@@ -1196,7 +1734,7 @@ class DockStateManager:
             return
 
         with self._lock:
-            if job.is_cancelled() or self._render_seq != seq:
+            if self._render_seq != seq:
                 _safe_unlink(ready_path)
                 return
             self._ready_wav_path = ready_path
@@ -1208,14 +1746,12 @@ class DockStateManager:
             self.track_version_id += 1
             self._reset_playback_timer_locked(ready_path)
             self.updated_at = time.time()
-            keep = self._keep_wav_set()
 
-        _cleanup_old_wav_files(keep_paths=keep)
+        self._cleanup_safe()
         self._sync_next_prebuffer()
 
     def play_now(self, payload: TrackPayload) -> Dict[str, Any]:
         track = self._make_track_dict(payload)
-        self.cancel_next_prebuffer()
         self._activate_track(track)
         return self.get_state()
 
@@ -1253,7 +1789,7 @@ class DockStateManager:
         if next_track is not None:
             self._activate_track(next_track)
         else:
-            _cleanup_old_wav_files(keep_paths=None)
+            _cleanup_old_wav_files(keep_paths=None, keep_prefixes=None)
         return self.get_state()
 
     def handle_track_ended(self, reported_version_id: Optional[int]) -> Dict[str, Any]:
@@ -1268,6 +1804,11 @@ class DockStateManager:
                     self._reset_playback_timer_locked(self._ready_wav_path)
                     self.updated_at = time.time()
                     logger.info("Repeat-1 replaying cached WAV: %s", self.current_track["title"])
+                    return self.get_state()
+                if self.stream_mode == "HLS-AAC" and self._active_hls is not None and not self._active_hls.is_live:
+                    self.track_version_id += 1
+                    self.updated_at = time.time()
+                    logger.info("Repeat-1 replaying cached HLS event stream: %s", self.current_track["title"])
                     return self.get_state()
                 if self.stream_mode == "MP3-320":
                     self.kill_live_mp3()
@@ -1366,7 +1907,7 @@ class DockStateManager:
             self._reset_playback_timer_locked(None)
             self.track_version_id += 1
             self.updated_at = time.time()
-        _cleanup_old_wav_files(keep_paths=None)
+        _cleanup_old_wav_files(keep_paths=None, keep_prefixes=None)
         return self.get_state()
 
     def remove_queue(self, index: Optional[int]) -> Dict[str, Any]:
@@ -1410,70 +1951,74 @@ dock_state = DockStateManager()
 # Zone 4: Lumei Smart Vibe & DJ Hotline Engine (SKILL-L33 Connected)
 # ---------------------------------------------------------------------------
 class LumeiVibeInterrogator:
-    """Lumei DJ Console — LLM-Compiled Edge Heuristics (Zero-API YouTube Innertube Vibe Engine)."""
+    """SKILL-L33 The Emotional Resonance Architect (Fast YouTube Innertube Interrogator)."""
 
     CLUSTERS: Dict[str, Dict[str, Any]] = {
         "jpop_chill": {
-            "name": "J-Pop Acoustic & First Take",
+            "name": "J-Pop & Asian Chill",
             "badge": "J-Pop Sunlit Chill",
-            "insight": "Sunlit acoustic vocals and warm live sessions with zero fatigue",
-            "keywords": ["yoasobi", "goose", "kobasolo", "yui", "aimyon", "first take", "j-pop", "anime"],
+            "insight": "แสงแดดยามเช้าและเสียงร้องสดใส ไร้แรงกดดัน",
+            "keywords": ["akb", "goose", "kobasolo", "yui", "ohara", "washio", "suzuki", "j-pop", "anime"],
             "seeds": [
-                {"artist": "THE FIRST TAKE", "query": "THE FIRST TAKE acoustic live session"},
+                {"artist": "AKB48", "query": "AKB48 acoustic live"},
                 {"artist": "Goose house", "query": "Goose house acoustic cover"},
                 {"artist": "kobasolo", "query": "kobasolo acoustic cover"},
                 {"artist": "YUI", "query": "YUI acoustic live session"},
-                {"artist": "Aimyon", "query": "Aimyon acoustic live"},
+                {"artist": "Sakurako Ohara", "query": "Sakurako Ohara acoustic"},
+                {"artist": "Reina Washio", "query": "Reina Washio THE FIRST TAKE"},
+                {"artist": "Airi Suzuki", "query": "Airi Suzuki THE FIRST TAKE"},
             ],
         },
-        "indie_acoustic": {
-            "name": "Indie Folk & Unplugged Live",
-            "badge": "Acoustic Unplugged",
-            "insight": "Organic acoustic guitar, intimate vocals, and natural live room warmth",
-            "keywords": ["acoustic", "unplugged", "folk", "indie", "tiny desk", "john mayer", "norah"],
+        "thai_acoustic": {
+            "name": "Thai Indie & Acoustic Live",
+            "badge": "Thai Acoustic Live",
+            "insight": "โฟล์คป๊อปไทยฟังสบาย จังหวะลมหายใจอบอุ่น",
+            "keywords": ["ปาล์มมี่", "palmy", "sarah", "ink", "waruntorn", "no one else", "bakery", "gun gun", "ชงเจริญ", "ดนตรีสด"],
             "seeds": [
-                {"artist": "NPR Tiny Desk", "query": "Tiny Desk Concert acoustic chill"},
-                {"artist": "John Mayer", "query": "John Mayer acoustic live session"},
-                {"artist": "Norah Jones", "query": "Norah Jones live acoustic"},
-                {"artist": "Jack Johnson", "query": "Jack Johnson acoustic unplugged"},
-                {"artist": "Indie Folk Session", "query": "Indie folk acoustic live session chill"},
+                {"artist": "ปาล์มมี่", "query": "ปาล์มมี่ acoustic unplugged"},
+                {"artist": "sarah salola", "query": "sarah salola live acoustic"},
+                {"artist": "Ink Waruntorn", "query": "Ink Waruntorn acoustic live"},
+                {"artist": "No One Else", "query": "No One Else acoustic"},
+                {"artist": "Bakery Music", "query": "Bakery Music acoustic chill"},
+                {"artist": "GUN GUN", "query": "GUN GUN acoustic session"},
+                {"artist": "ดนตรีสด นั่งชิลล์", "query": "ดนตรีสด acoustic cover ชิลๆ"},
             ],
         },
         "bossa_soul": {
             "name": "Jazz, Soul & Bossa Nova",
-            "badge": "Bossa & Vocal Jazz",
-            "insight": "Smooth seaside bossa nova and late-night vocal jazz grooves",
-            "keywords": ["olivia", "lisa ono", "bossa", "jazz", "soul", "bill evans", "chet baker"],
+            "badge": "Bossa & Seaside Soul",
+            "insight": "บอสซาโนวาชิลล์ริมทะเล กรูฟนุ่มนวลโปร่งสบาย",
+            "keywords": ["olivia", "ong", "lisa ono", "bossa", "jazz", "soul", "seaside"],
             "seeds": [
                 {"artist": "Olivia Ong", "query": "Olivia Ong live acoustic"},
                 {"artist": "Lisa Ono", "query": "Lisa Ono bossa nova live"},
-                {"artist": "Chet Baker", "query": "Chet Baker cool jazz vinyl"},
-                {"artist": "Bill Evans Trio", "query": "Bill Evans Trio jazz piano"},
-                {"artist": "Vocal Jazz Cafe", "query": "Vocal jazz live session acoustic"},
+                {"artist": "Little Love Jazz", "query": "Little Love Jazz acoustic"},
+                {"artist": "Ariña Neo-Soul", "query": "Ariña Neo-Soul chill session"},
+                {"artist": "Seaside Soul", "query": "Seaside soul bossa acoustic"},
             ],
         },
         "piano_virtuoso": {
-            "name": "Piano & Neoclassical",
+            "name": "Piano & Classical",
             "badge": "Piano Sanctuary",
-            "insight": "Delicate solo piano with wide negative space for calm focus",
-            "keywords": ["piano", "classical", "yiruma", "rousseau", "olafur", "einaudi", "brubeck"],
+            "insight": "เปียโนบรรเลงละมุน Negative Space กว้าง เปิดพื้นที่ให้จิตใจได้พัก",
+            "keywords": ["piano", "classical", "rousseau", "jurrivh", "brubeck", "olafur"],
             "seeds": [
-                {"artist": "Yiruma", "query": "Yiruma relaxing solo piano"},
-                {"artist": "Rousseau", "query": "Rousseau relaxing classical piano"},
-                {"artist": "Ludovico Einaudi", "query": "Ludovico Einaudi live piano"},
+                {"artist": "Rousseau", "query": "Rousseau relaxing piano"},
+                {"artist": "Jurrivh", "query": "Jurrivh piano solo"},
                 {"artist": "The Dave Brubeck Quartet", "query": "The Dave Brubeck Quartet cool jazz"},
+                {"artist": "Relaxing Piano", "query": "Relaxing Anime Piano Covers for Sleeping"},
             ],
         },
         "lofi_study": {
-            "name": "Lofi & Deep Focus Beats",
+            "name": "Lofi & Study Beats",
             "badge": "Lofi Study Sanctuary",
-            "insight": "Calm instrumental beats designed for effortless deep work",
-            "keywords": ["lofi", "study", "ambient", "chillhop", "cafe", "beats"],
+            "insight": "บีทผ่อนคลายคลอการทำงาน ไร้เสียงกวนสมาธิ",
+            "keywords": ["lofi", "study", "oneul", "soft mind", "sereneminds"],
             "seeds": [
-                {"artist": "Chillhop Acoustic", "query": "Chillhop relaxing piano guitar beats"},
+                {"artist": "Oneul", "query": "Oneul piano study beat"},
+                {"artist": "Soft Mind", "query": "Soft Mind lofi chill beats"},
                 {"artist": "Quiet Quest", "query": "Quiet Quest calm study music"},
-                {"artist": "Ambient Flow", "query": "Warm analog lofi chill beats"},
-                {"artist": "Cafe Instrumental", "query": "Relaxing cafe jazz lofi instrumental"},
+                {"artist": "SereneMinds", "query": "SereneMinds relaxing cafe beats"},
             ],
         },
     }
@@ -1487,7 +2032,7 @@ class LumeiVibeInterrogator:
     def __init__(self) -> None:
         self.cached_recs: List[Dict[str, Any]] = []
         self.last_track: str = ""
-        self.last_cluster_key: str = "bossa_soul"
+        self.last_cluster_key: str = "thai_acoustic"
         self.is_fetching: bool = False
         self.lock = threading.Lock()
 
@@ -1554,7 +2099,7 @@ class LumeiVibeInterrogator:
 
     def detect_cluster(self, current_title: str) -> str:
         if not current_title:
-            return random.choice(["indie_acoustic", "jpop_chill", "bossa_soul", "piano_virtuoso"])
+            return random.choice(["thai_acoustic", "jpop_chill", "bossa_soul", "piano_virtuoso"])
         low = current_title.lower()
         if any("\u3040" <= c <= "\u30ff" or "\u4e00" <= c <= "\u9fff" for c in current_title):
             return "jpop_chill"
@@ -1563,8 +2108,8 @@ class LumeiVibeInterrogator:
                 if kw in low:
                     return k
         if any("\u0e00" <= c <= "\u0e7f" for c in current_title):
-            return "indie_acoustic"
-        return random.choice(["indie_acoustic", "jpop_chill", "bossa_soul", "piano_virtuoso"])
+            return "thai_acoustic"
+        return random.choice(["thai_acoustic", "jpop_chill", "bossa_soul", "piano_virtuoso"])
 
     def _worker_fetch(self, cluster_key: str) -> None:
         with self.lock:
@@ -1574,7 +2119,7 @@ class LumeiVibeInterrogator:
 
         try:
             self.last_cluster_key = cluster_key
-            cluster = self.CLUSTERS.get(cluster_key, self.CLUSTERS["bossa_soul"])
+            cluster = self.CLUSTERS.get(cluster_key, self.CLUSTERS["thai_acoustic"])
             seed = random.choice(cluster["seeds"])
             candidates = self._innertube_search(
                 query=seed["query"],
@@ -1625,7 +2170,7 @@ class LumeiVibeInterrogator:
 
     def refresh(self, current_title: str = "") -> List[Dict[str, Any]]:
         choices = [k for k in self.CLUSTERS.keys() if k != self.last_cluster_key]
-        cluster_key = random.choice(choices) if choices else "bossa_soul"
+        cluster_key = random.choice(choices) if choices else "thai_acoustic"
         self._worker_fetch(cluster_key)
         with self.lock:
             return list(self.cached_recs)
@@ -1653,16 +2198,16 @@ class LumeiVibeInterrogator:
         low = cleaned.lower()
         if "japanese ai" in low or "ai music" in low or "ai generated" in low:
             badge_title = "AI Music"
-            custom_insight = "🎙️ DJ Pick: Warm Japanese AI Ballad & J-Pop vocals"
+            custom_insight = "🎙️ ดีเจจัดให้: เพลงญี่ปุ่น AI Ballad & J-Pop ละมุนใจ"
         elif "reiki" in low or "healing" in low:
             badge_title = "Healing"
-            custom_insight = "🎙️ DJ Pick: Restorative inner healing & ambient soundscape"
+            custom_insight = "🎙️ ดีเจจัดให้: คลื่นความถี่บำบัด Inner Healing & Reiki"
         elif "river flows" in low or "yiruma" in low:
             badge_title = "River Flows"
-            custom_insight = "🎙️ DJ Pick: Solo piano flow state (River Flows in You style)"
+            custom_insight = "🎙️ ดีเจจัดให้: เปียโนบรรเลง Flow State (River Flows in You Style)"
         else:
             badge_title = cleaned[:16].strip()
-            custom_insight = f'🎙️ Curated for your request: "{prompt[:35]}"'
+            custom_insight = f'🎙️ จัดให้ตามคำขอ: "{prompt[:35]}"'
 
         aesthetic_terms = [
             "live", "acoustic", "session", "unplugged", "first take", "bgm", "piano",
@@ -1751,7 +2296,15 @@ async def get_state(
     pos: Optional[float] = Query(default=None),
     dur: Optional[float] = Query(default=None),
     ver: Optional[int] = Query(default=None),
+    client: Optional[str] = Query(default=None),
+    armed: Optional[int] = Query(default=None),
 ) -> JSONResponse:
+    if client == "player":
+        dock_state.record_player_heartbeat(armed=bool(armed))
+    elif pos is not None or dur is not None:
+        dock_state.record_player_heartbeat(armed=True)
+    else:
+        dock_state.record_remote_heartbeat()
     if pos is not None or dur is not None:
         dock_state.update_player_telemetry(pos=pos, dur=dur, ver=ver)
     return JSONResponse(content=dock_state.get_state(), headers=NO_CACHE_HEADERS)
@@ -1759,6 +2312,7 @@ async def get_state(
 
 @app.post("/api/command")
 async def post_command(cmd: CommandRequest) -> JSONResponse:
+    dock_state.record_remote_heartbeat()
     action = cmd.action.strip().lower()
 
     if action == "play_now":
@@ -1960,7 +2514,7 @@ async def save_current_track() -> JSONResponse:
                 "saved": False,
                 "already_exists": True,
                 "filename": Path(track["target"]).name,
-                "message": "This track is already in your local music library.",
+                "message": "This track is already in your music library.",
             },
             headers=NO_CACHE_HEADERS,
         )
@@ -1995,7 +2549,7 @@ async def save_current_track() -> JSONResponse:
                 "saved": True,
                 "already_exists": True,
                 "filename": dest_path.name,
-                "message": f"Already saved in library: {dest_path.name}",
+                "message": f"มีไฟล์นี้อยู่แล้ว: {dest_path.name}",
             },
             headers=NO_CACHE_HEADERS,
         )
@@ -2012,7 +2566,7 @@ async def save_current_track() -> JSONResponse:
             "saved": True,
             "already_exists": False,
             "filename": dest_path.name,
-            "message": f"Saved to library: {dest_path.name}",
+            "message": f"บันทึกแล้ว: {dest_path.name}",
         },
         headers=NO_CACHE_HEADERS,
     )
@@ -2023,7 +2577,7 @@ async def save_current_track() -> JSONResponse:
 # ---------------------------------------------------------------------------
 @app.get("/stream/silence.wav")
 async def stream_silence() -> Response:
-    if not SILENCE_WAV_PATH.is_file():
+    if not SILENCE_WAV_PATH.is_file() or SILENCE_WAV_PATH.stat().st_size != len(SILENT_WAV_BYTES):
         TEMP_WAV_DIR.mkdir(parents=True, exist_ok=True)
         SILENCE_WAV_PATH.write_bytes(SILENT_WAV_BYTES)
     return FileResponse(
@@ -2047,6 +2601,44 @@ async def stream_current_wav() -> Response:
     return FileResponse(
         path=wav_path,
         media_type="audio/wav",
+        headers={
+            **NO_CACHE_HEADERS,
+            "Accept-Ranges": "bytes",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/stream/hls/{session_id}/index.m3u8")
+async def stream_hls_playlist(session_id: str) -> Response:
+    hls = dock_state.get_active_hls(session_id)
+    if hls is None or not hls.playlist_path.is_file():
+        raise HTTPException(status_code=404, detail="HLS playlist not available.")
+    content = hls.playlist_path.read_bytes()
+    return Response(
+        content=content,
+        media_type="application/vnd.apple.mpegurl",
+        headers=NO_CACHE_HEADERS,
+    )
+
+
+@app.get("/stream/hls/{session_id}/{segment_name}")
+async def stream_hls_segment(session_id: str, segment_name: str) -> Response:
+    if not re.match(r"^seg_\d+\.ts$", segment_name):
+        raise HTTPException(status_code=400, detail="Invalid HLS segment name.")
+    hls = dock_state.get_active_hls(session_id)
+    if hls is None:
+        raise HTTPException(status_code=404, detail="HLS session expired.")
+    seg_path = (hls.hls_dir / segment_name).resolve()
+    try:
+        seg_path.relative_to(hls.hls_dir.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid segment path.") from exc
+    if not seg_path.is_file():
+        raise HTTPException(status_code=404, detail="HLS segment not ready.")
+    return FileResponse(
+        path=seg_path,
+        media_type="video/MP2T",
         headers={
             **NO_CACHE_HEADERS,
             "Accept-Ranges": "bytes",
@@ -2109,7 +2701,7 @@ PLAYER_HTML = """<!DOCTYPE html>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>LUMEI SOUND DECK</title>
+<title>30-PIN WI-FI DOCK</title>
 <style type="text/css">
 html, body {
     margin: 0;
@@ -2240,7 +2832,7 @@ html, body {
 <div id="shell">
     <div id="headerBar">
         <div id="headerCell">
-            <span id="brandLabel">LUMEI SOUND DECK</span>
+            <span id="brandLabel">30-PIN WI-FI DOCK</span>
             <span id="statusPill">STANDBY</span>
         </div>
     </div>
@@ -2262,7 +2854,7 @@ html, body {
     </div>
 
     <div id="footerRow">
-        <div id="footerCell">HYBRID WAV 16/44.1 &middot; MP3 320K &middot; WI-FI DOCK</div>
+        <div id="footerCell">HYBRID WAV 16/44.1 &middot; HLS 256K &middot; 30-PIN DOCK</div>
     </div>
 </div>
 
@@ -2285,12 +2877,19 @@ html, body {
     var activeStatus = "idle";
     var activeStreamUrl = "/stream/current.wav";
     var isPlayingRealTrack = false;
+    var isKeepingAlive = false;
     var hasPlayedCurrent = false;
     var pendingAutoPlay = false;
     var lastEndedVersion = -1;
     var lastSeekId = -1;
     var pollInFlight = false;
-    var retryTimer = null;
+    var pollStartedAt = 0;
+    var activePollXhr = null;
+    var retryTimer1 = null;
+    var retryTimer2 = null;
+    var retryTimer3 = null;
+    var errorRetryTimer = null;
+    var errorRetryCount = 0;
 
     function setText(el, text) {
         if (el) {
@@ -2299,28 +2898,80 @@ html, body {
         }
     }
 
+    function clearPlayTimers() {
+        if (retryTimer1) {
+            clearTimeout(retryTimer1);
+            retryTimer1 = null;
+        }
+        if (retryTimer2) {
+            clearTimeout(retryTimer2);
+            retryTimer2 = null;
+        }
+        if (retryTimer3) {
+            clearTimeout(retryTimer3);
+            retryTimer3 = null;
+        }
+        if (errorRetryTimer) {
+            clearTimeout(errorRetryTimer);
+            errorRetryTimer = null;
+        }
+    }
+
     function sendCommand(payloadObj, onSuccess) {
-        var xhr = new XMLHttpRequest();
-        xhr.open("POST", "/api/command?_=" + new Date().getTime(), true);
-        xhr.setRequestHeader("Content-Type", "application/json");
-        xhr.onreadystatechange = function () {
-            if (xhr.readyState === 4 && xhr.status === 200 && onSuccess) {
-                try {
-                    onSuccess(JSON.parse(xhr.responseText));
-                } catch (e) {
-                    // ignore malformed JSON
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open("POST", "/api/command?_=" + new Date().getTime(), true);
+            xhr.setRequestHeader("Content-Type", "application/json");
+            xhr.timeout = 5000;
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState === 4 && xhr.status === 200 && onSuccess) {
+                    try {
+                        onSuccess(JSON.parse(xhr.responseText));
+                    } catch (e) {
+                        // ignore malformed JSON
+                    }
                 }
-            }
-        };
-        xhr.send(JSON.stringify(payloadObj));
+            };
+            xhr.send(JSON.stringify(payloadObj));
+        } catch (e) {
+            // ignore transient command send error
+        }
     }
 
     function tryPlayAudio() {
         try {
             audio.play();
         } catch (e) {
-            // iOS 7 fallback handled by canplay / retry timer
+            // iOS 7 fallback handled by canplay / retry timers
         }
+    }
+
+    function startSilenceKeepAlive() {
+        if (!isArmed) {
+            return;
+        }
+        clearPlayTimers();
+        isPlayingRealTrack = false;
+        hasPlayedCurrent = false;
+        pendingAutoPlay = false;
+        if (isKeepingAlive && !audio.paused && audio.src && audio.src.indexOf("/stream/silence.wav") !== -1) {
+            return;
+        }
+        isKeepingAlive = true;
+        try {
+            audio.pause();
+        } catch (e) {
+            // ignore
+        }
+        audio.loop = true;
+        audio.src = "/stream/silence.wav?_=" + new Date().getTime();
+        audio.load();
+        tryPlayAudio();
+    }
+
+    function stopSilenceKeepAlive() {
+        isKeepingAlive = false;
+        audio.loop = false;
     }
 
     function triggerTrackEnded() {
@@ -2362,22 +3013,39 @@ html, body {
     }
 
     function startCurrentStream(streamUrl) {
-        if (retryTimer) {
-            clearTimeout(retryTimer);
-            retryTimer = null;
-        }
+        clearPlayTimers();
+        stopSilenceKeepAlive();
         activeStreamUrl = streamUrl || "/stream/current.wav";
         isPlayingRealTrack = true;
         hasPlayedCurrent = false;
         pendingAutoPlay = true;
-        audio.src = activeStreamUrl + "?t=" + new Date().getTime();
+        errorRetryCount = 0;
+
+        try {
+            audio.pause();
+        } catch (e) {
+            // cleanly release previous iOS 7 CoreMedia socket before switching
+        }
+        audio.loop = false;
+        audio.src = activeStreamUrl + "?t=" + new Date().getTime() + "&v=" + activeVersionId;
         audio.load();
         tryPlayAudio();
-        retryTimer = setTimeout(function () {
-            if (isArmed && activeStatus === "playing" && pendingAutoPlay && audio.paused) {
+
+        retryTimer1 = setTimeout(function () {
+            if (isArmed && isPlayingRealTrack && activeStatus === "playing" && pendingAutoPlay && audio.paused) {
                 tryPlayAudio();
             }
-        }, 650);
+        }, 700);
+        retryTimer2 = setTimeout(function () {
+            if (isArmed && isPlayingRealTrack && activeStatus === "playing" && pendingAutoPlay && audio.paused) {
+                tryPlayAudio();
+            }
+        }, 1800);
+        retryTimer3 = setTimeout(function () {
+            if (isArmed && isPlayingRealTrack && activeStatus === "playing" && pendingAutoPlay && audio.paused) {
+                tryPlayAudio();
+            }
+        }, 3500);
     }
 
     function applyPendingSeek(state) {
@@ -2424,14 +3092,14 @@ html, body {
         var nextStatus = state.status || "idle";
         var nextVersion = state.track_version_id;
         var nextUrl = state.stream_url || "";
-        var modeText = state.stream_mode === "MP3-320" ? "MP3 320K STREAM" : "WAV 16/44.1 PCM";
+        var modeText = state.stream_mode === "HLS-AAC" ? "HLS 256K AAC STREAM" : (state.stream_mode === "MP3-320" ? "MP3 320K STREAM" : "WAV 16/44.1 PCM");
         var qLen = state.queue_length || 0;
         var repeatText = state.repeat_one ? "  |  REPEAT 1" : "";
         var readyText = state.next_ready ? "  |  NEXT READY" : "";
 
         setText(queueInfo, "QUEUE: " + qLen + readyText + repeatText);
         if (track && footerCell) {
-            setText(footerCell, modeText + "  -  LUMEI SOUND DECK");
+            setText(footerCell, modeText + "  -  30-PIN WI-FI DOCK");
         }
 
         if (track) {
@@ -2448,7 +3116,7 @@ html, body {
         }
 
         if (nextStatus === "playing") {
-            setText(statusPill, state.stream_mode === "MP3-320" ? "MP3" : "WAV");
+            setText(statusPill, state.stream_mode === "HLS-AAC" ? "HLS" : (state.stream_mode === "MP3-320" ? "MP3" : "WAV"));
             setText(ledStatus, "NOW PLAYING");
         } else if (nextStatus === "buffering") {
             setText(statusPill, "LOAD");
@@ -2472,7 +3140,11 @@ html, body {
             }
             if (track && nextStatus === "playing" && nextUrl) {
                 startCurrentStream(nextUrl);
+            } else if (nextStatus === "buffering" || nextStatus === "idle") {
+                startSilenceKeepAlive();
             } else {
+                clearPlayTimers();
+                stopSilenceKeepAlive();
                 isPlayingRealTrack = false;
                 pendingAutoPlay = false;
                 audio.pause();
@@ -2484,39 +3156,70 @@ html, body {
 
         if (nextStatus !== activeStatus) {
             activeStatus = nextStatus;
-            if (nextStatus === "buffering") {
-                isPlayingRealTrack = false;
-                pendingAutoPlay = false;
-                audio.pause();
+            if (nextStatus === "buffering" || nextStatus === "idle") {
+                startSilenceKeepAlive();
             } else if (nextStatus === "paused") {
+                clearPlayTimers();
+                stopSilenceKeepAlive();
                 pendingAutoPlay = false;
                 audio.pause();
             } else if (nextStatus === "playing" && track && nextUrl) {
-                if (audio.src && audio.src.indexOf(nextUrl) !== -1) {
+                if (
+                    isPlayingRealTrack
+                    && !audio.error
+                    && audio.src
+                    && audio.src.indexOf(nextUrl) !== -1
+                    && audio.src.indexOf("v=" + activeVersionId) !== -1
+                ) {
                     pendingAutoPlay = true;
                     tryPlayAudio();
                 } else {
                     startCurrentStream(nextUrl);
                 }
-            } else if (nextStatus === "idle" || nextStatus === "error") {
+            } else if (nextStatus === "error") {
+                clearPlayTimers();
+                stopSilenceKeepAlive();
                 isPlayingRealTrack = false;
                 pendingAutoPlay = false;
                 audio.pause();
                 audio.removeAttribute("src");
                 audio.load();
             }
+        } else if (nextStatus === "playing" && track && nextUrl && !isPlayingRealTrack) {
+            startCurrentStream(nextUrl);
         }
 
         applyPendingSeek(state);
     }
 
+    function finishPoll(xhr) {
+        if (activePollXhr === xhr) {
+            activePollXhr = null;
+        }
+        pollInFlight = false;
+    }
+
     function pollState() {
         checkClientEndOfTrack();
+        var now = new Date().getTime();
         if (pollInFlight) {
-            return;
+            if (now - pollStartedAt > 5500) {
+                if (activePollXhr) {
+                    try {
+                        activePollXhr.abort();
+                    } catch (e) {
+                        // ignore abort error
+                    }
+                    activePollXhr = null;
+                }
+                pollInFlight = false;
+            } else {
+                return;
+            }
         }
         pollInFlight = true;
-        var url = "/api/state?_=" + new Date().getTime();
+        pollStartedAt = now;
+        var url = "/api/state?_=" + now + "&client=player&armed=" + (isArmed ? "1" : "0");
         if (isArmed && isPlayingRealTrack && activeVersionId > 0) {
             var curPos = audio.currentTime;
             var curDur = audio.duration;
@@ -2527,35 +3230,82 @@ html, body {
                 url += "&dur=" + curDur.toFixed(2);
             }
         }
-        var xhr = new XMLHttpRequest();
-        xhr.open("GET", url, true);
-        xhr.onreadystatechange = function () {
-            if (xhr.readyState === 4) {
-                pollInFlight = false;
-                if (xhr.status === 200) {
-                    try {
-                        var data = JSON.parse(xhr.responseText);
-                        applyState(data);
-                    } catch (e) {
-                        setText(ledStatus, "SYNC ERROR");
-                    }
-                } else {
-                    setText(statusPill, "OFFLINE");
-                }
+        try {
+            var xhr = new XMLHttpRequest();
+            activePollXhr = xhr;
+            xhr.open("GET", url, true);
+            try {
+                xhr.timeout = 4500;
+            } catch (e) {
+                // older WebKit fallback handled by pollStartedAt watchdog
             }
-        };
-        xhr.send(null);
+            xhr.ontimeout = function () {
+                finishPoll(xhr);
+                setText(statusPill, "RETRY");
+            };
+            xhr.onerror = function () {
+                finishPoll(xhr);
+                setText(statusPill, "OFFLINE");
+            };
+            xhr.onabort = function () {
+                finishPoll(xhr);
+            };
+            xhr.onreadystatechange = function () {
+                if (xhr.readyState === 4) {
+                    finishPoll(xhr);
+                    if (xhr.status === 200) {
+                        try {
+                            var data = JSON.parse(xhr.responseText);
+                            applyState(data);
+                        } catch (e) {
+                            setText(ledStatus, "SYNC ERROR");
+                        }
+                    } else if (xhr.status !== 0) {
+                        setText(statusPill, "OFFLINE");
+                    }
+                }
+            };
+            xhr.send(null);
+        } catch (e) {
+            pollInFlight = false;
+            activePollXhr = null;
+        }
     }
 
-    audio.addEventListener("canplay", function () {
-        if (isArmed && activeStatus === "playing" && pendingAutoPlay && audio.paused) {
+    function onAudioReady() {
+        if (isArmed && isPlayingRealTrack && activeStatus === "playing" && pendingAutoPlay && audio.paused) {
             tryPlayAudio();
+        }
+    }
+
+    audio.addEventListener("loadeddata", onAudioReady, false);
+    audio.addEventListener("canplay", onAudioReady, false);
+    audio.addEventListener("canplaythrough", onAudioReady, false);
+
+    audio.addEventListener("playing", function () {
+        if (isPlayingRealTrack) {
+            pendingAutoPlay = false;
+            hasPlayedCurrent = true;
+            errorRetryCount = 0;
         }
     }, false);
 
-    audio.addEventListener("playing", function () {
-        pendingAutoPlay = false;
-        hasPlayedCurrent = true;
+    audio.addEventListener("error", function () {
+        if (isArmed && isPlayingRealTrack && activeStatus === "playing" && activeStreamUrl && errorRetryCount < 2) {
+            errorRetryCount += 1;
+            if (errorRetryTimer) {
+                clearTimeout(errorRetryTimer);
+            }
+            errorRetryTimer = setTimeout(function () {
+                if (isArmed && isPlayingRealTrack && activeStatus === "playing") {
+                    audio.loop = false;
+                    audio.src = activeStreamUrl + "?t=" + new Date().getTime() + "&v=" + activeVersionId + "&r=" + errorRetryCount;
+                    audio.load();
+                    pendingAutoPlay = true;
+                    tryPlayAudio();
+                }
+            }, 1200);
+        }
     }, false);
 
     audio.addEventListener("timeupdate", function () {
@@ -2574,7 +3324,10 @@ html, body {
         setText(ledStatus, "DOCK ARMED");
 
         // Unlock iOS 7 Safari User-Gesture Audio immediately inside onclick
+        // Loop 2s silent WAV while idle/buffering so iOS 7 never suspends Safari!
         isPlayingRealTrack = false;
+        isKeepingAlive = true;
+        audio.loop = true;
         audio.src = "/stream/silence.wav?_=" + new Date().getTime();
         audio.load();
         audio.play();
@@ -2679,6 +3432,51 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     background: var(--accent);
     box-shadow: 0 0 10px var(--accent);
     flex-shrink: 0;
+  }
+  .header-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .dock-link-pill {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 4px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    background: rgba(239, 68, 68, 0.14);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.42);
+  }
+  .dock-link-pill.online {
+    background: rgba(34, 197, 94, 0.14);
+    color: #86efac;
+    border-color: rgba(34, 197, 94, 0.42);
+  }
+  .dock-link-pill.unarmed {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.45);
+  }
+  .dock-warn-banner {
+    max-width: 760px;
+    margin: 0 auto 8px;
+    padding: 6px 10px;
+    border-radius: 9px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(245, 158, 11, 0.14);
+    color: #fcd34d;
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    display: none;
+    text-align: center;
+  }
+  .dock-warn-banner.offline {
+    background: rgba(239, 68, 68, 0.15);
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.45);
   }
   .status-badge {
     font-size: 11px;
@@ -3240,7 +4038,10 @@ REMOTE_HTML = r"""<!DOCTYPE html>
         <span class="brand-tagline">Pure Line. Timeless Sound.</span>
       </span>
     </div>
-    <span id="dockStatusBadge" class="status-badge">IDLE</span>
+    <div class="header-badges">
+      <span id="dockLinkPill" class="dock-link-pill">&#9888; Dock Offline</span>
+      <span id="dockStatusBadge" class="status-badge">IDLE</span>
+    </div>
   </div>
 </header>
 
@@ -3261,17 +4062,17 @@ REMOTE_HTML = r"""<!DOCTYPE html>
           <span>&#128251;</span>
           <span>ASK LUMEI &mdash; What are we listening to today?</span>
         </div>
-        <span id="serverHealthPill" class="server-pill">&#9679; Checking server...</span>
+        <span id="serverHealthPill" class="server-pill">&#9679; กำลังเช็กเซิร์ฟเวอร์...</span>
       </div>
 
       <div class="dj-hotline-box">
         <form class="dj-input-row" onsubmit="submitDJRequest(event)">
           <input id="djRequestInput" class="dj-input" type="text"
-                 placeholder="&#127897;&#65039; Ask DJ Lumei... e.g. AI Music, #reikihealing, River Flows in You, vocal jazz"
+                 placeholder="&#127897;&#65039; สายตรง DJ Lumei... เช่น AI Music, #reikihealing, River Flows in You, vocal jazz"
                  autocomplete="off">
           <div class="dj-btn-group">
-            <button class="btn btn-purple" type="submit">&#127897;&#65039; Request</button>
-            <button class="btn" type="button" onclick="refreshVibeRecs()">&#127922; Random Vibe</button>
+            <button class="btn btn-purple" type="submit">&#127897;&#65039; ขอเพลง</button>
+            <button class="btn" type="button" onclick="refreshVibeRecs()">&#127922; สุ่ม Vibe</button>
           </div>
         </form>
         <div class="hotline-chips">
@@ -3284,7 +4085,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div id="recsList" class="list">
-        <div class="empty">Tuning Vibe recommendations via Edge Heuristics...</div>
+        <div class="empty">กำลังจูน Vibe จากคลัง DNA ดนตรี (SKILL-L33)...</div>
       </div>
     </div>
   </section>
@@ -3296,7 +4097,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <button id="ytSearchBtn" class="btn btn-primary" type="submit">Search</button>
     </form>
     <div id="ytResults" class="list">
-      <div class="empty">Search a song or paste a YouTube link to stream bit-perfect 16-bit/44.1kHz WAV PCM to your 30-pin dock.</div>
+      <div class="empty">Search a song or paste a YouTube link to stream bit-perfect 16-bit/44.1kHz WAV PCM (or HLS 256k for >56 min) to your 30-Pin Dock.</div>
     </div>
   </section>
 
@@ -3310,7 +4111,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <input id="libFilter" type="text" placeholder="Filter FLAC / WAV / M4A / MP3..." oninput="renderLibrary()">
     </div>
     <div id="libList" class="list">
-      <div class="empty">Loading local music library...</div>
+      <div class="empty">Loading music library...</div>
     </div>
   </section>
 
@@ -3328,6 +4129,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 </main>
 
 <div class="now-playing">
+  <div id="dockWarnBanner" class="dock-warn-banner"></div>
   <div class="np-inner">
     <div class="np-meta">
       <div class="np-text">
@@ -3434,7 +4236,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     const container = document.getElementById("recsList");
     lumeiRecs = Array.isArray(recs) ? recs : [];
     if (!lumeiRecs.length) {
-      container.innerHTML = '<div class="empty">Tuning Vibe recommendations...</div>';
+      container.innerHTML = '<div class="empty">กำลังจูน Vibe จากคลัง DNA ดนตรี...</div>';
       return;
     }
     container.innerHTML = "";
@@ -3453,8 +4255,8 @@ REMOTE_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="actions">
-          <button class="btn btn-purple btn-sm" type="button">&#9654; Play Now</button>
-          <button class="btn btn-sm" type="button">+ Queue</button>
+          <button class="btn btn-purple btn-sm" type="button">&#9654; ฟังเลย</button>
+          <button class="btn btn-sm" type="button">+ ต่อคิว</button>
         </div>
       `;
       const [playBtn, queueBtn] = card.querySelectorAll("button");
@@ -3476,18 +4278,18 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       duration: rec.duration || rec.badge || "DJ Vibe"
     };
     if (!targetUrl && rec.query) {
-      showToast("Resolving YouTube stream link...");
+      showToast("กำลังค้นหาลิงก์ YouTube...");
       try {
         const res = await fetch("/api/search?q=" + encodeURIComponent(rec.query));
         const data = await res.json();
         if (res.ok && data.results && data.results.length > 0) {
           track = data.results[0];
         } else {
-          showToast("No playable link found for this track");
+          showToast("ไม่พบลิงก์สตรีมสำหรับเพลงนี้");
           return;
         }
       } catch (err) {
-        showToast("Connection error");
+        showToast("เชื่อมต่อล้มเหลว");
         return;
       }
     }
@@ -3496,14 +4298,14 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 
   async function loadVibeRecs() {
     const container = document.getElementById("recsList");
-    container.innerHTML = '<div class="empty" style="color:#c084fc;">&#10024; Tuning Vibe recommendations via Edge Heuristics...</div>';
+    container.innerHTML = '<div class="empty" style="color:#c084fc;">&#10024; กำลังจูน Vibe จากคลัง DNA ดนตรี (SKILL-L33)...</div>';
     try {
       const res = await fetch("/api/recs/vibe?_=" + Date.now(), { cache: "no-store" });
       if (res.ok) {
         renderRecs(await res.json());
       }
     } catch (err) {
-      container.innerHTML = '<div class="empty">Failed to load Vibe recommendations. Tap Random Vibe to retry.</div>';
+      container.innerHTML = '<div class="empty">โหลด Vibe แนะนำไม่สำเร็จ กดสุ่ม Vibe ใหม่อีกครั้ง</div>';
     }
   }
 
@@ -3516,7 +4318,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       return;
     }
     const container = document.getElementById("recsList");
-    container.innerHTML = `<div class="empty" style="color:#c084fc;">&#128251; DJ Lumei tuning your request: "${escapeHtml(prompt)}"...</div>`;
+    container.innerHTML = `<div class="empty" style="color:#c084fc;">&#128251; DJ Lumei กำลังจูนคลื่นรับคำขอ: "${escapeHtml(prompt)}"...</div>`;
     try {
       const res = await fetch("/api/recs/request", {
         method: "POST",
@@ -3525,9 +4327,9 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       });
       const data = await res.json();
       renderRecs(data);
-      showToast(`Curated for: "${prompt.slice(0, 24)}"`);
+      showToast(`DJ Lumei จัดเพลงให้ตามคำขอ: "${prompt.slice(0, 22)}"`);
     } catch (err) {
-      showToast("Request failed. Please try again.");
+      showToast("การขอเพลงขัดข้อง กรุณาลองใหม่");
       loadVibeRecs();
     }
   }
@@ -3542,14 +4344,14 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     const input = document.getElementById("djRequestInput");
     if (input) input.value = "";
     const container = document.getElementById("recsList");
-    container.innerHTML = '<div class="empty" style="color:#c084fc;">&#127922; Scouting fresh tracks from YouTube...</div>';
+    container.innerHTML = '<div class="empty" style="color:#c084fc;">&#127922; กำลังสเกาต์หาเพลงใหม่จาก YouTube ตาม DNA ดนตรี...</div>';
     try {
       const res = await fetch("/api/recs/refresh?_=" + Date.now(), { cache: "no-store" });
       const data = await res.json();
       renderRecs(data);
-      showToast("Fresh Vibe tuned");
+      showToast("จูน Vibe ใหม่สำเร็จแล้ว");
     } catch (err) {
-      showToast("Failed to refresh Vibe");
+      showToast("การจูน Vibe ล้มเหลว");
     }
   }
 
@@ -3567,7 +4369,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       }
       const state = await res.json();
       renderState(state);
-      if (payload.action === "play_now") showToast("Playing on Sound Deck");
+      if (payload.action === "play_now") showToast("Playing on 30-Pin Dock");
       if (payload.action === "add_queue") showToast("Added to Queue");
       if (payload.action === "shuffle_library") showToast("Shuffling Music Library");
       if (payload.action === "shuffle_queue") showToast("Queue Shuffled");
@@ -3634,7 +4436,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 
   async function loadLibrary() {
     const container = document.getElementById("libList");
-    container.innerHTML = '<div class="empty">Scanning local music library...</div>';
+    container.innerHTML = '<div class="empty">Scanning music library...</div>';
     try {
       const res = await fetch("/api/library?_=" + Date.now());
       const data = await res.json();
@@ -3656,7 +4458,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     );
 
     if (!filtered.length) {
-      container.innerHTML = '<div class="empty">No audio files found in ./music_library (.flac, .wav, .m4a, .mp3).</div>';
+      container.innerHTML = '<div class="empty">No audio files found in MUSIC_LIBRARY_DIR (.flac, .wav, .m4a, .mp3).</div>';
       return;
     }
 
@@ -3698,7 +4500,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       if (lastState) savedVersionId = lastState.track_version_id;
       btn.classList.add("saved");
       btn.innerHTML = "&#10003; Saved";
-      showToast(data.message || "Saved to local music library");
+      showToast(data.message || "Saved to music library");
       if (libraryTracks.length > 0 && !data.already_exists) {
         loadLibrary();
       }
@@ -3712,19 +4514,47 @@ REMOTE_HTML = r"""<!DOCTYPE html>
   function renderState(state) {
     lastState = state;
     const badge = document.getElementById("dockStatusBadge");
+    const dockLinkPill = document.getElementById("dockLinkPill");
+    const dockWarnBanner = document.getElementById("dockWarnBanner");
     const serverPill = document.getElementById("serverHealthPill");
     const npLabel = document.getElementById("npLabel");
+
+    if (dockLinkPill) {
+      dockLinkPill.classList.remove("online", "unarmed");
+      if (state.player_online && state.player_armed) {
+        dockLinkPill.classList.add("online");
+        dockLinkPill.innerHTML = "&#9679; iPhone 4s";
+      } else if (state.player_online) {
+        dockLinkPill.classList.add("unarmed");
+        dockLinkPill.innerHTML = "&#9888; Tap Arm";
+      } else {
+        dockLinkPill.innerHTML = "&#9888; Dock Offline";
+      }
+    }
+    if (dockWarnBanner) {
+      dockWarnBanner.classList.remove("offline");
+      if (!state.player_online && state.current_track && (state.status === "playing" || state.status === "buffering")) {
+        dockWarnBanner.classList.add("offline");
+        dockWarnBanner.style.display = "block";
+        dockWarnBanner.innerHTML = "&#9888; iPhone 4s ขาดการเชื่อมต่อ &mdash; เปิดหน้า /player บน iPhone 4s แล้วกด TAP TO ARM DOCK";
+      } else if (state.player_online && !state.player_armed && state.current_track) {
+        dockWarnBanner.style.display = "block";
+        dockWarnBanner.innerHTML = "&#9888; iPhone 4s เชื่อมต่อแล้ว แต่ยังไม่ได้ปลดล็อกเสียง &mdash; กด TAP TO ARM DOCK บนจอ iPhone 4s";
+      } else {
+        dockWarnBanner.style.display = "none";
+      }
+    }
 
     if (serverPill) {
       serverPill.classList.remove("warn", "offline");
       if (state.server_ready) {
-        serverPill.innerHTML = "&#9679; Server Ready &middot; yt-dlp + WAV";
+        serverPill.innerHTML = "&#9679; พร้อมดึงเพลง &middot; yt-dlp + WAV";
       } else if (state.ffmpeg_ok && !state.yt_dlp_ok) {
         serverPill.classList.add("warn");
-        serverPill.innerHTML = "&#9650; yt-dlp Missing (Local Only)";
+        serverPill.innerHTML = "&#9650; yt-dlp ไม่พร้อม (Local Only)";
       } else {
         serverPill.classList.add("offline");
-        serverPill.innerHTML = "&#10005; ffmpeg Missing";
+        serverPill.innerHTML = "&#10005; ffmpeg ไม่พร้อมใช้งาน";
       }
     }
     const npTitle = document.getElementById("npTitle");
@@ -3764,9 +4594,11 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     badge.textContent = state.status === "buffering" ? "BUFFERING" : (state.status || "idle").toUpperCase();
     const repeatTag = state.repeat_one ? " · REPEAT 1" : "";
     const modePillHtml = state.current_track
-      ? (state.stream_mode === "MP3-320"
-          ? '<span class="mode-pill mode-mp3">MP3 320k Stream</span>'
-          : '<span class="mode-pill mode-wav">WAV 16/44.1</span>')
+      ? (state.stream_mode === "HLS-AAC"
+          ? '<span class="mode-pill mode-mp3">HLS 256k Stream</span>'
+          : (state.stream_mode === "MP3-320"
+              ? '<span class="mode-pill mode-mp3">MP3 320k Stream</span>'
+              : '<span class="mode-pill mode-wav">WAV 16/44.1</span>'))
       : "";
 
     if (state.status === "playing") {
@@ -3817,7 +4649,11 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     btnPlayPause.textContent = state.status === "playing" ? "Pause" : (state.status === "error" ? "Retry" : "Play");
 
     const queue = state.queue || [];
-    document.getElementById("queueHeader").textContent = `Up Next Queue (${queue.length})`;
+    const readyCount = typeof state.prebuffered_count === "number"
+      ? state.prebuffered_count
+      : queue.filter((q) => q.buffer_status === "ready").length;
+    const readySummary = readyCount > 0 ? ` · ${readyCount} Ready` : "";
+    document.getElementById("queueHeader").textContent = `Up Next Queue (${queue.length}${readySummary})`;
     const qContainer = document.getElementById("queueList");
 
     if (!queue.length) {
@@ -3827,15 +4663,14 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 
     qContainer.innerHTML = "";
     queue.forEach((item, idx) => {
+      const bstat = item.buffer_status || (idx === 0 ? (state.next_ready ? "ready" : state.next_status) : "queued");
       let nextBadge = "";
-      if (idx === 0) {
-        if (state.next_ready) {
-          nextBadge = '<span class="q-pill q-ready">&#9889; Ready</span>';
-        } else if (state.next_status === "buffering") {
-          nextBadge = '<span class="q-pill q-buffering">&#9203; Buffering...</span>';
-        } else if (state.next_status === "mp3_live") {
-          nextBadge = '<span class="q-pill q-mp3">&#128251; MP3 320k Live</span>';
-        }
+      if (bstat === "ready") {
+        nextBadge = '<span class="q-pill q-ready">&#9889; Ready</span>';
+      } else if (bstat === "buffering") {
+        nextBadge = '<span class="q-pill q-buffering">&#9203; Buffering...</span>';
+      } else if (bstat === "mp3_live") {
+        nextBadge = '<span class="q-pill q-mp3">&#128251; HLS Stream</span>';
       }
       const card = document.createElement("div");
       card.className = "card";
@@ -3867,11 +4702,16 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       }
     } catch (err) {
       document.getElementById("dockStatusBadge").textContent = "OFFLINE";
+      const dockLinkPill = document.getElementById("dockLinkPill");
+      if (dockLinkPill) {
+        dockLinkPill.classList.remove("online", "unarmed");
+        dockLinkPill.innerHTML = "&#9888; Dock Offline";
+      }
       const serverPill = document.getElementById("serverHealthPill");
       if (serverPill) {
         serverPill.classList.remove("warn");
         serverPill.classList.add("offline");
-        serverPill.innerHTML = "&#10005; Server Offline";
+        serverPill.innerHTML = "&#10005; Laptop Server Offline";
       }
     }
   }
@@ -3919,23 +4759,21 @@ def detect_lan_ip() -> str:
 
 
 def run_preflight_checks() -> None:
-    """Verify ffmpeg, yt-dlp, node, ensure music_library exists, and print LAN URLs."""
+    """Verify ffmpeg, yt-dlp, ensure music_library exists, and print LAN URLs."""
     MUSIC_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
     ffmpeg_path = shutil.which("ffmpeg")
     yt_dlp_path = shutil.which("yt-dlp")
-    node_path = shutil.which("node")
     lan_ip = detect_lan_ip()
 
     print("=" * 68)
-    print("  LUMEI SOUND DECK — 30-PIN WI-FI DOCK STREAMER (iOS 7.1.2+)")
+    print("  LUMEI SOUND DECK — 30-PIN WI-FI DOCK STREAMER (iPhone 4s / iOS 7.1.2)")
     print("=" * 68)
-    print(f"  [ffmpeg]        : {'OK -> ' + ffmpeg_path if ffmpeg_path else 'MISSING! Install ffmpeg and add to PATH.'}")
-    print(f"  [yt-dlp]        : {'OK -> ' + yt_dlp_path if yt_dlp_path else 'MISSING! Run: pip install -U yt-dlp'}")
-    print(f"  [node]          : {'OK -> ' + node_path if node_path else 'OPTIONAL (Recommended for yt-dlp 2026+ YouTube extraction)'}")
+    print(f"  [ffmpeg]        : {'OK -> ' + ffmpeg_path if ffmpeg_path else 'MISSING! Please install ffmpeg and add to PATH.'}")
+    print(f"  [yt-dlp]        : {'OK -> ' + yt_dlp_path if yt_dlp_path else 'MISSING! Run: pip install yt-dlp'}")
     print(f"  [music_library] : {MUSIC_LIBRARY_DIR.resolve()}")
     print("-" * 68)
-    print(f"  Player URL (iPhone 4s / iOS 7.1.2): http://{lan_ip}:{PORT}/player")
-    print(f"  Remote URL (Main Smartphone)      : http://{lan_ip}:{PORT}/remote")
+    print(f"  Player URL (iPhone 4s - iOS 7.1.2): http://{lan_ip}:{PORT}/player")
+    print(f"  Remote URL (Main Phone)           : http://{lan_ip}:{PORT}/remote")
     print("=" * 68)
 
     if not ffmpeg_path:
@@ -3944,6 +4782,31 @@ def run_preflight_checks() -> None:
         logger.warning("yt-dlp is missing. YouTube search/streaming will be unavailable until installed.")
 
 
+_win_ctrl_handler_ref = None
+
+
+def _install_shutdown_cleanup_hooks() -> None:
+    """Guarantee queue & Temp WAV cache are cleared to silence.wav on exit or Windows console close."""
+    global _win_ctrl_handler_ref
+    atexit.register(dock_state.shutdown_all)
+    if platform.system() == "Windows":
+        try:
+            handler_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+            def _ctrl_handler(_ctrl_type: int) -> bool:
+                try:
+                    dock_state.shutdown_all()
+                except (OSError, RuntimeError) as exc:
+                    logger.warning("Shutdown cleanup warning: %s", exc)
+                return False
+
+            _win_ctrl_handler_ref = handler_type(_ctrl_handler)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(_win_ctrl_handler_ref, True)
+        except Exception as exc:
+            logger.debug("Windows console ctrl handler setup skipped: %s", exc)
+
+
 if __name__ == "__main__":
+    _install_shutdown_cleanup_hooks()
     run_preflight_checks()
     uvicorn.run(app, host=HOST, port=PORT, log_level="info")
