@@ -252,5 +252,6 @@ This project is open-source and licensed under the **GNU Affero General Public L
 ## Disclaimer
 
 This project is intended strictly for personal, non-commercial, and educational use to repurpose legacy audio hardware.
-• Third-Party Services & Terms of Service: This software uses third-party tools (such as yt-dlp) to retrieve audio streams. Fetching audio, downloading media, or bypassing advertisements from platforms like YouTube may violate their Terms of Service (ToS).
+• Third-Party Services & Terms of Service: This software uses third-party tools (such as yt-dlp) to retrieve audio streams. Fetching audio, downloading media, or bypassing advertisements from platforms like YouTube may violate their Terms of Service (ToS), even if you hold an active YouTube Premium subscription.
+• Account Safety (Do Not Use Personal Cookies): By default, this app operates without logging into any account. Do not configure or link your personal Google/YouTube browser cookies to yt-dlp to bypass bot checks or rate limits, as doing so may result in your personal account being flagged, restricted, or permanently suspended.
 • Copyright & User Responsibility: This repository does not host, distribute, or provide any copyrighted audio files. Users are solely responsible for ensuring that their use of this tool complies with applicable copyright laws and the terms of service of any third-party platforms they access. The author assumes no liability for any misuse or resulting consequences.
