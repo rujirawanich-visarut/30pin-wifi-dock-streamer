@@ -1,9 +1,12 @@
 # 30-Pin Wi-Fi Dock Streamer (Lumei Sound Deck)
 
-**Breathe new life into your classic 30-pin speaker dock—with CD-quality Wi-Fi audio and wireless phone control.**  
+**Breathe new life into your classic 30-pin speaker dock—or any wired stereo—with CD-quality Wi-Fi audio and wireless phone control.**  
 *Zero soldering. Zero jailbreaking. Zero monthly subscriptions.*
 
-Turn an old **iPhone 4s** (iOS 7.1.2+) and a beloved 30-pin speaker dock—like the **Geneva Sound System Model S**, **Yamaha PDX series**, **Bose SoundDock**, or **Bowers & Wilkins Zeppelin**—into a modern, lossless Wi-Fi music streamer that you control from the couch using your everyday smartphone.
+Turn an old **iPhone 4s** (iOS 7.1.2+) and a classic 30-pin speaker dock—like the **Geneva Sound System Model S**, **Yamaha PDX series**, **Bose SoundDock**, or **Bowers & Wilkins Zeppelin**—into a modern, lossless Wi-Fi music streamer controlled from the couch using your everyday smartphone.
+
+> **✨ Bonus — Works with Modern Android Phones & Tablets Too!**  
+> Don't have an old iPhone 4s? **Any modern Android smartphone or tablet** can also run the `/player` page in Chrome right out of the box (tested and verified!). Plug an Android phone or tablet into a **USB-C DAC**, **3.5mm AUX cable**, or **powered speakers / home Hi-Fi amp**, and turn it into a dedicated wireless CD-quality Wi-Fi streamer controlled from your main phone.
 
 ![Real-world setup of an iPhone 4s docked on a Yamaha PDX-30 30-pin speaker running the Wi-Fi player](assets/demo-setup-yamaha-pdx30.jpg)
 *Real-world setup: An old iPhone 4s sitting in a classic Yamaha PDX-30 30-pin dock, armed and waiting for wireless commands over home Wi-Fi.*
@@ -12,21 +15,24 @@ Turn an old **iPhone 4s** (iOS 7.1.2+) and a beloved 30-pin speaker dock—like 
 
 ## Why Use This Instead of a Cheap Bluetooth Adapter?
 
-Classic 30-pin docks from the 2000s and 2010s were built with serious wooden/acoustic cabinets and rich amplifiers that still outperform many modern smart speakers. Most of them sit in a closet today only because their connector is outdated or their old Bluetooth sounds flat.
+Classic 30-pin docks from the 2000s and 2010s were built with serious acoustic cabinets and rich amplifiers that still outperform many modern smart speakers. Most of them sit in a closet today only because their connector is outdated or their old Bluetooth sounds flat.
 
 Here is why this setup sounds noticeably better:
 
 - **Wi-Fi Instead of Bluetooth Compression:** Regular tracks stream over your home Wi-Fi as uncompressed **CD-quality audio (16-bit / 44.1 kHz WAV)**—not squeezed through old Bluetooth 2.1 codecs.
-- **Pure Analog 30-Pin Line-Out:** Your old iPhone 4s has a well-regarded built-in **Cirrus Logic audio chip (DAC)**. Because it feeds the speaker directly through the 30-pin dock connector (bypassing the headphone jack and app equalizers), you get full dynamic range and a wide, warm soundstage.
-- **Your Daily Phone Stays in Your Hand:** Leave the old iPhone 4s permanently docked and charging. Pick songs, scrub the timeline, build queues, and save favorite tracks right from your main phone's browser.
-- **No Hardware Hacking:** No soldering boards, no jailbreaking, and no App Store downloads needed on the old iPhone—everything runs right inside Safari.
+- **Pure Analog 30-Pin Line-Out (or USB DAC on Android):** Your old iPhone 4s has a well-regarded built-in **Cirrus Logic audio chip (DAC)** feeding pure line-level audio directly through the 30-pin connector (bypassing the headphone jack and app equalizers). Or use a **modern Android phone/tablet** wired to a USB DAC or AUX input for equally clean results.
+- **Instant Track Skips & Non-Stop Playback (`v1.3.0`):** Up to **5 upcoming songs** in your queue pre-load quietly in the background (with live `⚡ Ready` / `⏳ Buffering...` badges on your remote) so skipping tracks feels instant—and long 1-hour+ mixes or 24/7 radio streams play smoothly via native HLS streaming.
+- **Your Daily Phone Stays in Your Hand:** Leave the iPhone 4s (or spare Android device) permanently docked and charging. Pick songs, scrub the timeline, see live dock connection status, and save favorite tracks right from your main phone's browser.
+- **No Hardware Hacking:** No soldering boards, no jailbreaking, and no App Store downloads needed—everything runs right inside the web browser.
 
 ---
 
 ## What You Need
 
-1. **A classic 30-pin speaker dock** (Geneva, Yamaha, Bose, B&W Zeppelin, Klipsch, etc.)
-2. **An old iPhone 4s** (or similar legacy iPhone/iPod touch running **iOS 7.1.2 or newer**) that can still join your home Wi-Fi
+1. **A classic 30-pin speaker dock** (Geneva, Yamaha, Bose, B&W Zeppelin, Klipsch, etc.) — *or any AUX / USB-DAC speaker system if using an Android player*
+2. **A dedicated Player device:**
+   - An old **iPhone 4s** (or similar legacy iPhone/iPod touch running **iOS 7.1.2 or newer**) docked on your 30-pin speaker, **OR**
+   - A **modern Android smartphone or tablet** (tested on latest Android + Chrome) connected to your speaker/DAC via USB-C or 3.5mm AUX
 3. **A computer on the same Wi-Fi** (Windows PC, Mac, Linux laptop, or Raspberry Pi) to do the heavy lifting in the background
 4. **Your everyday smartphone** (iPhone or Android) to act as your wireless remote control
 
@@ -36,12 +42,12 @@ Here is why this setup sounds noticeably better:
 
 ![Audio Data Pipeline Architecture — 30-Pin Wi-Fi Dock Streamer](assets/architecture-pipeline.jpg)
 
-In plain terms, the work is split across 4 simple stages so your old iPhone never slows down or overheats:
+In plain terms, the work is split across 4 simple stages so your player device never slows down or overheats:
 
-1. **You pick the music (Your Main Phone):** Open the remote page on your everyday phone to search YouTube, browse your own FLAC/WAV/MP3 collection, or ask **DJ Lumei** for a mood (like *"late night vocal jazz"* or *"warm acoustic piano"*).
-2. **Your computer prepares the audio (Host PC/Mac):** A lightweight Python app (`dock_streamer.py`) downloads and converts the audio into crisp CD-quality WAV—pre-loading the next song in your queue so transitions happen seamlessly. *(For extra-long mixes over ~56 minutes or live radio streams, it automatically switches to smooth 320 kbps MP3 streaming.)*
-3. **The docked iPhone 4s acts as a pure music receiver:** Because the computer did all the hard work, the iPhone 4s stays cool and idle—just receiving the clean Wi-Fi stream and converting it through its Cirrus Logic DAC.
-4. **Your 30-pin dock fills the room:** Pure analog line-level audio goes straight from the 30-pin connector into your dock's built-in amplifier and speakers.
+1. **You pick the music (Your Main Phone):** Open the remote page (`/remote`) on your everyday phone to search YouTube, browse your own FLAC/WAV/MP3 collection, or ask **DJ Lumei** for a mood (like *"late night vocal jazz"* or *"warm acoustic piano"*). You'll also see live connection status for your player and buffer badges (`⚡ Ready`) for every queued song.
+2. **Your computer prepares the audio (Host PC/Mac):** A lightweight Python app (`dock_streamer.py`) fetches and converts the audio into crisp CD-quality WAV—automatically pre-loading up to **5 upcoming tracks** in the background so hitting *Next* is instant. *(For extra-long mixes over ~56 minutes or 24/7 live streams, it automatically switches to smooth Apple Native HLS 256 kbps AAC streaming—starting playback in 1–3 seconds.)*
+3. **Your docked iPhone 4s (or Android phone/tablet) acts as a pure music receiver:** Because the computer did all the hard work, the player stays cool and idle—just receiving the clean Wi-Fi stream and converting it cleanly through its DAC.
+4. **Your speaker fills the room:** Pure analog audio flows straight from the 30-pin dock connector (or Android AUX/USB DAC) into your speaker's amplifier.
 
 ---
 
@@ -50,7 +56,7 @@ In plain terms, the work is split across 4 simple stages so your old iPhone neve
 Once connected, open the **Lumei Sound Deck** remote on your main phone and switch between three tabs:
 
 - **📻 DJ Lumei (Smart Mood Radio — Free, No AI Key Needed):** Type the vibe you want in plain English or Thai, or tap one-click mood chips (*Vocal Jazz Live*, *BGM Piano*, *The First Take*, *Healing*, *AI Music*). It automatically filters out harsh remixes, bass boosts, and club edits to keep the sound relaxed and pleasant on home speakers.
-- **▶️ YouTube Search & One-Tap Save:** Search any song or paste a YouTube link. Love what you're hearing? Tap **`💾 Save`** on your remote to save that CD-quality WAV straight into your permanent local music folder.
+- **▶️ YouTube Search & One-Tap Save:** Search any song or paste a YouTube link (even 2-hour ambient mixes or 24/7 live radio!). Love what you're hearing? Tap **`💾 Save`** on your remote to save that CD-quality WAV straight into your permanent local music folder.
 - **💿 Your Own Lossless Library:** Drop your `.flac`, `.wav`, `.m4a`, or `.mp3` files into the `music_library` folder on your computer—they show up automatically on your remote ready to play.
 
 ---
@@ -123,38 +129,41 @@ python3 dock_streamer.py
 
 When it starts, look at the terminal window—it will print **two exact web addresses** for your home Wi-Fi, looking something like this:
 ```text
-Player URL (iPhone 4s / iOS 7.1.2): http://192.168.1.100:8080/player
-Remote URL (Main Smartphone)      : http://192.168.1.100:8080/remote
+Player URL (iPhone 4s / Android) : http://192.168.1.100:8080/player
+Remote URL (Main Smartphone)     : http://192.168.1.100:8080/remote
 ```
 
 ---
 
-### Step 3: Connect Your Two Phones and Hit Play
+### Step 3: Connect Your Player & Remote and Hit Play
 
-1. **On the old iPhone 4s (docked on your speaker):**
+1. **On your Player device (old iPhone 4s docked on 30-Pin speaker — OR a modern Android phone/tablet wired to your speaker/DAC):**
    - Make sure it is connected to the **same Wi-Fi** as your computer.
-   - Open **Safari** and type the **Player URL** shown on your computer (ending in `/player`).
-   - Tap the big **`TAP TO ARM DOCK`** button once (this unlocks audio playback in old Safari).
-   - **Pro Tip:** In Safari, tap **Share → Add to Home Screen** for a clean full-screen display, and set **Settings → General → Auto-Lock → Never** so your dock stays awake like a real Hi-Fi display.
+   - Open **Safari** (on iPhone 4s) or **Chrome** (on Android) and go to the **Player URL** shown on your computer (ending in `/player`).
+   - Tap the big **`TAP TO ARM DOCK`** button once (this unlocks browser audio playback).
+   - **Pro Tip (iPhone 4s):** Tap **Share → Add to Home Screen** for a clean full-screen display, and set **Settings → General → Auto-Lock → Never** so your dock stays awake like a real Hi-Fi display.
+   - **Pro Tip (Android Phone / Tablet):** Tap the Chrome menu (**⋮**) → **Add to Home screen**, plug in your charger + USB DAC / AUX cable, and keep screen timeout long (or enable *Stay awake while charging*) for uninterrupted multi-hour sessions.
 
-2. **On your everyday smartphone:**
+2. **On your everyday smartphone (Remote Control):**
    - Open Safari or Chrome and go to the **Remote URL** (ending in `/remote`).
-   - Pick a mood in **DJ Lumei**, search **YouTube**, or choose a song from **Local Library**—music will start pouring out of your 30-pin speaker dock!
+   - Check the green **`● iPhone 4s`** (player connected) indicator at the top, then pick a mood in **DJ Lumei**, search **YouTube**, or choose a song from **Local Library**—music will start pouring out of your speaker!
 
 ---
 
 ## Quick Troubleshooting
 
 - **My phones can't open the web address:**
-  - Make sure your computer, iPhone 4s, and main phone are all on the **exact same Wi-Fi network** (not Guest Wi-Fi or cellular data).
+  - Make sure your computer, Player device, and main phone are all on the **exact same Wi-Fi network** (not Guest Wi-Fi or cellular data).
   - On Windows, set your Wi-Fi network profile to **Private** and allow **Python** / inbound **TCP Port 8080** through Windows Defender Firewall when prompted.
+- **The remote shows `⚠ Tap Arm` or `⚠ Dock Offline`:**
+  - Glance at your iPhone 4s or Android player screen—make sure the `/player` page is still open and tap **`TAP TO ARM DOCK`** once if prompted.
 - **YouTube songs suddenly stop loading:**
   - YouTube changes its backend periodically. Update the YouTube helper with one command and restart the server:
     ```bash
     pip install -U yt-dlp
     ```
-- **Music stops when the iPhone 4s screen turns off:**
-  - Set **Settings → General → Auto-Lock → Never** on the iPhone 4s (it stays charged while sitting in the 30-pin dock anyway).
+- **Music pauses when the screen turns off:**
+  - Set **Auto-Lock → Never** (iPhone 4s) or keep the screen awake while charging (Android). On iOS 7.1.2, `v1.2.0+` also runs an automatic silent audio keep-alive loop during track changes so Safari won't sleep between songs.
 - **Port 8080 is already in use:**
   - Close any older terminal window still running the server, or start it on another port (see *Advanced Configuration* below).
 
@@ -163,20 +172,26 @@ Remote URL (Main Smartphone)      : http://192.168.1.100:8080/remote
 ## Under the Hood: Technical Architecture & Advanced Config
 
 <details>
-<summary><strong>Click to expand engineering specs, environment variables, and cache details (for Developers & Technical Audiophiles)</strong></summary>
+<summary><strong>Click to expand engineering specs, v1.1–v1.3 architecture upgrades, environment variables, and cache details (for Developers & Technical Audiophiles)</strong></summary>
 
 ### Core Engineering Highlights
 - **Single-File Host Server (`dock_streamer.py`):** Built with **FastAPI + Uvicorn + FFmpeg + yt-dlp**. Zero external databases, zero cloud APIs, zero LLM keys.
-- **Hybrid Audio Router (600 MB Threshold):**
-  - **Standard Tracks (`<= 600 MB` / `<= 56 min`):** Rendered to uncompressed **16-bit / 44.1 kHz Stereo WAV (PCM)** with finite RIFF headers and served via `FileResponse` with full `HTTP 206 Partial Content` and `Accept-Ranges: bytes` support required by iOS 7's `AppleCoreMedia`.
-  - **Long Mixes (`> 600 MB` / `> 56 min`) & Live Streams:** Automatically falls back to real-time **Chunked MP3 320 kbps CBR** piping (`yt-dlp -> ffmpeg -f mp3 -b:a 320k -fflags nobuffer -flush_packets 1 pipe:1`) with zero disk staging.
-- **Double-Buffer Pre-Rendering & Triple-Layer Auto-Play:**
-  - While Track 1 plays, the host pre-renders Track 2 (`next_<id>.wav`) in the background for 0-second track promotion.
-  - **Triple-Layer End Detection** works around legacy iOS 7 Safari `<audio>` quirks using: (1) ES5 `addEventListener("ended")`, (2) 1.5s polling + `timeupdate` checks, and (3) a pause-aware server-side WAV duration watchdog.
-- **Interactive Seek Bar (WAV Mode):** Drag-locked timeline scrubber with snapback protection and watchdog resync; automatically locks in live `MP3-320` pipe mode.
-- **100% Strict Legacy iOS 7.1.2 Compatibility:** `/player` uses strictly **ES5 JavaScript** (`var`, `XMLHttpRequest`, `JSON.parse`) and legacy CSS (`display: table/table-cell`, `px/%`) with zero ES6+ syntax, Flexbox, or CSS custom properties.
+- **Hybrid Auto-Fallback Audio Router (600 MB Threshold):**
+  - **Standard Tracks (`<= 600 MB` / `<= 56 min`):** Rendered to uncompressed **16-bit / 44.1 kHz Stereo WAV (PCM)** with finite RIFF headers and served via `FileResponse` with full `HTTP 206 Partial Content` and `Accept-Ranges: bytes` support required by iOS 7's `AppleCoreMedia` (and natively supported by Android Chrome).
+  - **Long Mixes (`> 600 MB` / `> 56 min`) & 24/7 Live Streams (`v1.1.0+`):** Automatically switches to **Apple Native HLS v3** (`/stream/hls/{session_id}/index.m3u8` + 4-second **AAC 256 kbps** MPEG-TS `.ts` segments with path-traversal protection and `HTTP 206` support). Long VoD mixes use `#EXT-X-PLAYLIST-TYPE:EVENT` (playback starts from `0:00` in ~1–3s), while 24/7 live streams use a bounded 8-segment rolling window (`-hls_list_size 8 -hls_flags delete_segments`).
+- **Rolling Multi-Track Queue Pre-Buffering & In-Flight Handoff (`v1.3.0+`):**
+  - Sequentially pre-renders up to **5 upcoming WAV tracks** (`MAX_PREBUFFER_TRACKS = 5`) under a **1.5 GB** total temp cap (`MAX_PREBUFFER_BYTES`) for instant **0-second promotion** across consecutive `Next` skips, with live queue badges (`⚡ Ready`, `⏳ Buffering...`, `📻 HLS Stream`) on `/remote`.
+  - **In-Flight Handoff & Auto-Retry:** Pressing `Next` onto a track currently mid-buffer smoothly adopts the active background download/render instead of restarting `yt-dlp`, backed by transparent 1× YouTube auto-retry on transient decode errors.
+  - **Triple-Layer End Detection** overcomes legacy Safari `<audio>` quirks using: (1) ES5 `addEventListener("ended")`, (2) 1.5s polling + `timeupdate` checks, and (3) a pause-aware server-side WAV duration watchdog.
+- **iOS 7.1.2 Keep-Alive, Bulletproof ES5 Receiver & Live Telemetry (`v1.2.0+`):**
+  - `/player` is written in **100% Strict ES5 JavaScript** (`var`, `XMLHttpRequest`, `JSON.parse`) and legacy CSS (`display: table/table-cell`, `px/%`)—ensuring rock-solid compatibility from **iOS 7.1.2 Safari** all the way to **modern Android Chrome**.
+  - Loops a lightweight 2-second `/stream/silence.wav` (`352 KB`) during `buffering` and armed `idle` states so iOS 7 Safari won't suspend WebKit/JS timers during long renders.
+  - Protected against silent XHR polling deadlocks via `xhr.timeout = 4500`, stale-lock watchdog (`> 5500ms`), and multi-step playback retries (`700ms / 1800ms / 3500ms`).
+  - Live `/player` heartbeats (`player_online` & `player_armed`) feed real-time status pills (`● iPhone 4s`, `⚠ Tap Arm`, `⚠ Dock Offline`) directly to `/remote`.
+- **Interactive Seek Bar (WAV Mode):** Drag-locked timeline scrubber with snapback protection and watchdog resync; automatically disables WAV-only Seek Bar and One-Tap Save while streaming HLS.
 - **Lumei DJ Console (LLM-Compiled Edge Heuristics):** Mood taxonomies, EN/TH natural-language filler decontamination, acoustic quality anchors, and negative genre filters are compiled directly into deterministic Python heuristics querying the YouTube Innertube API locally in `< 1–2s` with zero LLM API calls.
-- **Maintenance-Free Temp Cache:** Strictly caps staged temp files (`%TEMP%\lumei_dock_wav_cache` on Windows or `/tmp/lumei_dock_wav_cache` on macOS/Linux) to a maximum of **2 WAV files** (`current` + `next`), auto-purging on track change, queue edit, stop, or shutdown.
+- **Zero-Leak Maintenance-Free Temp Cache (`v1.3.0+`):**
+  - Always cleans temp staging (`%TEMP%\lumei_dock_wav_cache` on Windows or `/tmp/lumei_dock_wav_cache` on macOS/Linux) down to **`silence.wav` only** on startup, stop, server shutdown (`atexit`, `Ctrl+C`, Windows `SetConsoleCtrlHandler` console close), and automatically after **3 minutes (`180s`)** if all clients go offline.
 
 ### Optional Environment Variables
 
@@ -203,11 +218,17 @@ python -X utf8 dock_streamer.py
 ```
 
 ### Manual Temp Cache Cleanup (Optional)
-After an abrupt power loss, you can safely clear leftover temporary WAV files:
-- **Windows (PowerShell):** `Remove-Item "$env:TEMP\lumei_dock_wav_cache\*.wav*" -Force -ErrorAction SilentlyContinue`
-- **macOS / Linux:** `rm -f /tmp/lumei_dock_wav_cache/*.wav*`
+After an abrupt power loss, you can safely clear leftover temporary files:
+- **Windows (PowerShell):** `Remove-Item "$env:TEMP\lumei_dock_wav_cache\*" -Recurse -Force -ErrorAction SilentlyContinue`
+- **macOS / Linux:** `rm -rf /tmp/lumei_dock_wav_cache/*`
 
 </details>
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, and v1.3.0 Rolling 5-Track Queue Pre-Buffering, In-Flight Handoff & Zero-Leak Temp Cleanup).
 
 ---
 
