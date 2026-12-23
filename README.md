@@ -248,3 +248,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS
 ## License
 
 This project is open-source and licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See the [LICENSE](LICENSE) file for full details.
+
+## Disclaimer
+
+This project is intended strictly for personal, non-commercial, and educational use to repurpose legacy audio hardware.
+• Third-Party Services & Terms of Service: This software uses third-party tools (such as yt-dlp) to retrieve audio streams. Fetching audio, downloading media, or bypassing advertisements from platforms like YouTube may violate their Terms of Service (ToS).
+• Copyright & User Responsibility: This repository does not host, distribute, or provide any copyrighted audio files. Users are solely responsible for ensuring that their use of this tool complies with applicable copyright laws and the terms of service of any third-party platforms they access. The author assumes no liability for any misuse or resulting consequences.
