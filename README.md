@@ -165,6 +165,17 @@ Remote URL (Main Smartphone)     : http://192.168.1.100:8080/remote
 
 ---
 
+## ⚡ Fastest Way: One-Shot Setup with an AI Agent
+
+Using an AI coding agent (such as AGY, Codex, Antigravity, or Cursor)? Skip the manual steps—just copy and paste this prompt into your agent:
+text
+Please set up and run the GitHub repository "rujirawanich-visarut/30pin-wifi-dock-streamer" on this machine:
+1. Check if Python 3.11+, FFmpeg, and Node.js are installed; install any missing tools (use winget on Windows or brew on macOS).
+2. Clone the repository into a clean folder and install all dependencies from requirements.txt.
+3. Start the server (use "python -X utf8 dock_streamer.py" on Windows, or "python3 dock_streamer.py" on macOS/Linux).
+4. Ensure TCP port 8080 is reachable on my local Wi-Fi network, then print the exact /player and /remote URLs for me to open on my phones.
+Use code with caution.
+
 ## Quick Troubleshooting
 
 - **My phones can't open the web address:**
