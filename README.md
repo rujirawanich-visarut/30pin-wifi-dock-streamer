@@ -159,6 +159,8 @@ Remote URL (Main Smartphone)     : http://192.168.1.100:8080/remote
    - Open Safari or Chrome and go to the **Remote URL** (ending in `/remote`).
    - Check the green **`● iPhone 4s`** (player connected) indicator at the top, then pick a mood in **DJ Lumei**, search **YouTube**, or choose a song from **Local Library**—music will start pouring out of your speaker!
 
+![Remote UI](assets/Remote%20UI.png)
+
 ---
 
 ## Quick Troubleshooting
