@@ -9,7 +9,18 @@ Turn an old **iPhone 4s** (iOS 7.1.2+) and a classic 30-pin speaker dock—like 
 > Don't have an old iPhone 4s? **Any modern Android smartphone or tablet** can also run the `/player` page in Chrome right out of the box (tested and verified!). Plug an Android phone or tablet into a **USB-C DAC**, **3.5mm AUX cable**, or **powered speakers / home Hi-Fi amp**, and turn it into a dedicated wireless CD-quality Wi-Fi streamer controlled from your main phone.
 
 ![Real-world setup of an iPhone 4s docked on a Yamaha PDX-30 30-pin speaker running the Wi-Fi player](assets/demo-setup-yamaha-pdx30.jpg)
-*Real-world setup: An old iPhone 4s sitting in a classic Yamaha PDX-30 30-pin dock, armed and waiting for wireless commands over home Wi-Fi.*
+*Real-world setup #1: An old iPhone 4s sitting in a classic Yamaha PDX-30 30-pin dock, armed and waiting for wireless commands over home Wi-Fi.*
+
+---
+
+## Give Your Beloved '90s RCA Stereo a Lossless Wi-Fi Soul
+
+Still holding onto a favorite **'90s wooden speaker set or vintage Hi-Fi stereo** that only has classic red-and-white **RCA inputs**? You don't have to retire it—and you don't have to settle for a generic Bluetooth-with-DAC box that compresses your music and changes the warm, familiar tone you fell in love with decades ago.
+
+Grab a **retired Android smartphone sitting in your drawer**—especially an older phone with a great built-in headphone DAC (or pair a modern Android phone/tablet with a USB-C DAC)—plug in a simple **3.5mm-to-RCA cable**, and open `/player` in Chrome. Overnight, your nostalgic '90s speakers get a **modern, lossless Wi-Fi brain** streaming uncompressed CD-quality audio (`16-bit / 44.1 kHz WAV`) straight into those classic analog knobs, controlled effortlessly from your everyday phone.
+
+![Real-world setup of a classic 90s wooden Leona SWS-202 RCA speaker system paired with a spare Android smartphone running the Wi-Fi player](assets/demo-setup-90s-rca-android.jpg)
+*Real-world setup #2: Giving a classic '90s wooden 2.1 RCA speaker system (Leona SWS-202) a second life—powered by a spare Android phone's built-in DAC and a simple 3.5mm-to-RCA cable streaming lossless 16-bit/44.1 kHz WAV over Wi-Fi.*
 
 ---
 
