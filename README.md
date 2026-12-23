@@ -245,6 +245,15 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS
 
 ---
 
+## Acknowledgments
+
+This project is built on top of several outstanding open-source tools and libraries. Special thanks to their maintainers and contributors:
+
+* **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — Feature-rich command-line audio/video extractor used to retrieve YouTube streams and metadata.
+* **[FFmpeg](https://ffmpeg.org/)** ([GitHub Mirror](https://github.com/FFmpeg/FFmpeg)) — Multimedia framework powering lossless 16-bit/44.1 kHz WAV transcoding and Apple Native HLS streaming.
+* **[FastAPI](https://github.com/fastapi/fastapi)** — Modern, high-performance Python web framework driving the host server, REST endpoints, and HTTP byte-range streaming.
+* **[Uvicorn](https://github.com/Kludex/uvicorn)** — Lightweight ASGI web server running the local Python backend smoothly over home Wi-Fi.
+
 ## License
 
 This project is open-source and licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See the [LICENSE](LICENSE) file for full details.
