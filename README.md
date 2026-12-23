@@ -60,6 +60,8 @@ In plain terms, the work is split across 4 simple stages so your player device n
 3. **Your docked iPhone 4s (or Android phone/tablet) acts as a pure music receiver:** Because the computer did all the hard work, the player stays cool and idle—just receiving the clean Wi-Fi stream and converting it cleanly through its DAC.
 4. **Your speaker fills the room:** Pure analog audio flows straight from the 30-pin dock connector (or Android AUX/USB DAC) into your speaker's amplifier.
 
+![Why Does It Sound Better — Laptop as Digital Transport, Phone as Pure DAC](assets/why-it-sounds-better.jpg)
+
 ---
 
 ## What You Can Play
