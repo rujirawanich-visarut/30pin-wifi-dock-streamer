@@ -51,7 +51,7 @@ Here is why this setup sounds noticeably better:
 
 ## How It Works at a Glance
 
-![Audio Data Pipeline Architecture — 30-Pin Wi-Fi Dock Streamer](assets/architecture-pipeline.jpg)
+![Audio Data Pipeline Architecture — 30-Pin Wi-Fi Dock Streamer](assets/architecture-pipeline.jpeg)
 
 In plain terms, the work is split across 4 simple stages so your player device never slows down or overheats:
 
