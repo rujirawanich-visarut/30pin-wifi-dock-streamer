@@ -32,7 +32,7 @@ Here is why this setup sounds noticeably better:
 
 - **Wi-Fi Instead of Bluetooth Compression:** Regular tracks stream over your home Wi-Fi as uncompressed **CD-quality audio (16-bit / 44.1 kHz WAV)**—not squeezed through old Bluetooth 2.1 codecs.
 - **Pure Analog 30-Pin Line-Out (or USB DAC on Android):** Your old iPhone 4s has a well-regarded built-in **Cirrus Logic audio chip (DAC)** feeding pure line-level audio directly through the 30-pin connector (bypassing the headphone jack and app equalizers). Or use a **modern Android phone/tablet** wired to a USB DAC or AUX input for equally clean results.
-- **Instant Track Skips & Non-Stop Playback (`v1.3.0`):** Up to **5 upcoming songs** in your queue pre-load quietly in the background (with live `⚡ Ready` / `⏳ Buffering...` badges on your remote) so skipping tracks feels instant—and long 1-hour+ mixes or 24/7 radio streams play smoothly via native HLS streaming.
+- **Instant Track Skips & Non-Stop Playback (`v1.4.0`):** Up to **3 upcoming songs** in your queue pre-load gently in the background with smart pacing (with live `⚡ Ready`, `⏳ Buffering...`, and `🔄 Retrying` badges on your remote) so skipping tracks feels instant without triggering YouTube rate-limits—and long 1-hour+ mixes or 24/7 radio streams play smoothly via native HLS streaming.
 - **Your Daily Phone Stays in Your Hand:** Leave the iPhone 4s (or spare Android device) permanently docked and charging. Pick songs, scrub the timeline, see live dock connection status, and save favorite tracks right from your main phone's browser.
 - **No Hardware Hacking:** No soldering boards, no jailbreaking, and no App Store downloads needed—everything runs right inside the web browser.
 
@@ -56,7 +56,7 @@ Here is why this setup sounds noticeably better:
 In plain terms, the work is split across 4 simple stages so your player device never slows down or overheats:
 
 1. **You pick the music (Your Main Phone):** Open the remote page (`/remote`) on your everyday phone to search YouTube, browse your own FLAC/WAV/MP3 collection, or ask **DJ Lumei** for a mood (like *"late night vocal jazz"* or *"warm acoustic piano"*). You'll also see live connection status for your player and buffer badges (`⚡ Ready`) for every queued song.
-2. **Your computer prepares the audio (Host PC/Mac):** A lightweight Python app (`dock_streamer.py`) fetches and converts the audio into crisp CD-quality WAV—automatically pre-loading up to **5 upcoming tracks** in the background so hitting *Next* is instant. *(For extra-long mixes over ~56 minutes or 24/7 live streams, it automatically switches to smooth Apple Native HLS 256 kbps AAC streaming—starting playback in 1–3 seconds.)*
+2. **Your computer prepares the audio (Host PC/Mac):** A lightweight Python app (`dock_streamer.py`) fetches and converts the audio into crisp CD-quality WAV—gently pre-loading up to **3 upcoming tracks** in the background with smart YouTube pacing so hitting *Next* is instant. *(For extra-long mixes over ~56 minutes or 24/7 live streams, it automatically switches to smooth Apple Native HLS 256 kbps AAC streaming—starting playback in 1–3 seconds.)*
 3. **Your docked iPhone 4s (or Android phone/tablet) acts as a pure music receiver:** Because the computer did all the hard work, the player stays cool and idle—just receiving the clean Wi-Fi stream and converting it cleanly through its DAC.
 4. **Your speaker fills the room:** Pure analog audio flows straight from the 30-pin dock connector (or Android AUX/USB DAC) into your speaker's amplifier.
 
@@ -198,17 +198,17 @@ Use code with caution.
 ## Under the Hood: Technical Architecture & Advanced Config
 
 <details>
-<summary><strong>Click to expand engineering specs, v1.1–v1.3 architecture upgrades, environment variables, and cache details (for Developers & Technical Audiophiles)</strong></summary>
+<summary><strong>Click to expand engineering specs, v1.1–v1.4 architecture upgrades, environment variables, and cache details (for Developers & Technical Audiophiles)</strong></summary>
 
 ### Core Engineering Highlights
 - **Single-File Host Server (`dock_streamer.py`):** Built with **FastAPI + Uvicorn + FFmpeg + yt-dlp**. Zero external databases, zero cloud APIs, zero LLM keys.
 - **Hybrid Auto-Fallback Audio Router (600 MB Threshold):**
   - **Standard Tracks (`<= 600 MB` / `<= 56 min`):** Rendered to uncompressed **16-bit / 44.1 kHz Stereo WAV (PCM)** with finite RIFF headers and served via `FileResponse` with full `HTTP 206 Partial Content` and `Accept-Ranges: bytes` support required by iOS 7's `AppleCoreMedia` (and natively supported by Android Chrome).
-  - **Long Mixes (`> 600 MB` / `> 56 min`) & 24/7 Live Streams (`v1.1.0+`):** Automatically switches to **Apple Native HLS v3** (`/stream/hls/{session_id}/index.m3u8` + 4-second **AAC 256 kbps** MPEG-TS `.ts` segments with path-traversal protection and `HTTP 206` support). Long VoD mixes use `#EXT-X-PLAYLIST-TYPE:EVENT` (playback starts from `0:00` in ~1–3s), while 24/7 live streams use a bounded 8-segment rolling window (`-hls_list_size 8 -hls_flags delete_segments`).
-- **Rolling Multi-Track Queue Pre-Buffering & In-Flight Handoff (`v1.3.0+`):**
-  - Sequentially pre-renders up to **5 upcoming WAV tracks** (`MAX_PREBUFFER_TRACKS = 5`) under a **1.5 GB** total temp cap (`MAX_PREBUFFER_BYTES`) for instant **0-second promotion** across consecutive `Next` skips, with live queue badges (`⚡ Ready`, `⏳ Buffering...`, `📻 HLS Stream`) on `/remote`.
-  - **In-Flight Handoff & Auto-Retry:** Pressing `Next` onto a track currently mid-buffer smoothly adopts the active background download/render instead of restarting `yt-dlp`, backed by transparent 1× YouTube auto-retry on transient decode errors.
-  - **Triple-Layer End Detection** overcomes legacy Safari `<audio>` quirks using: (1) ES5 `addEventListener("ended")`, (2) 1.5s polling + `timeupdate` checks, and (3) a pause-aware server-side WAV duration watchdog.
+  - **Long Mixes (`> 600 MB` / `> 56 min`) & 24/7 Live Streams (`v1.1.0+`, hardened `v1.3.1`):** Automatically switches to **Apple Native HLS v3** (`/stream/hls/{session_id}/index.m3u8` + 4-second **AAC 256 kbps** MPEG-TS `.ts` segments with path-traversal protection and `HTTP 206` support). Uses atomic playlist writes (`-hls_flags temp_file`), session-scoped file-backed `stderr` logs + `--no-progress` (eliminating Windows 4 KB pipe deadlocks on long mixes), and resilient `yt-dlp` retries/timeouts (`--retries 10`, `--fragment-retries 10`, `--socket-timeout 20`). Long VoD mixes use `#EXT-X-PLAYLIST-TYPE:EVENT` (starting at `0:00` in ~1–3s), while 24/7 live streams use a bounded 8-segment rolling window (`delete_segments+temp_file`).
+- **Smart-Paced Queue Pre-Buffering, Backoff & In-Flight Handoff (`v1.3.0–v1.4.0`):**
+  - Sequentially pre-renders up to **3 upcoming WAV tracks** (`MAX_PREBUFFER_TRACKS = 3`, configurable) under a **1.5 GB** total temp cap (`MAX_PREBUFFER_BYTES`) with configurable YouTube pacing (`PREBUFFER_YOUTUBE_DELAY_SEC = 10.0s` + jitter) to prevent burst rate-limiting, while Local files and `Play Now`/`Next` remain immediate.
+  - **Resilient Retry Visibility:** Bot-check / `429` errors enter timed exponential backoff (`30s → 90s → 180s`) with temporary global YouTube background cooldown (transient errors back off `5s → 15s → 30s`), surfaced transparently as **`🔄 Retrying (n/3 · Xs)`** or **`⚠ Failed`** badges with a one-tap **`↻ Retry`** button on `/remote`.
+  - **In-Flight Handoff & Triple-Layer End Detection:** Pressing `Next` onto a track mid-buffer smoothly adopts the active download, while ES5 `ended`, 1.5s polling + `timeupdate`, and a pause-aware server WAV watchdog keep playback advancing reliably.
 - **iOS 7.1.2 Keep-Alive, Bulletproof ES5 Receiver & Live Telemetry (`v1.2.0+`):**
   - `/player` is written in **100% Strict ES5 JavaScript** (`var`, `XMLHttpRequest`, `JSON.parse`) and legacy CSS (`display: table/table-cell`, `px/%`)—ensuring rock-solid compatibility from **iOS 7.1.2 Safari** all the way to **modern Android Chrome**.
   - Loops a lightweight 2-second `/stream/silence.wav` (`352 KB`) during `buffering` and armed `idle` states so iOS 7 Safari won't suspend WebKit/JS timers during long renders.
@@ -228,6 +228,9 @@ By default, `dock_streamer.py` scans `./music_library` (auto-created on startup)
 | `MUSIC_LIBRARY_DIR` | `./music_library` | Folder scanned recursively for `.flac`, `.wav`, `.m4a`, `.mp3` and target folder for One-Tap Save |
 | `PORT` | `8080` | Plain HTTP port (plain HTTP avoids legacy iOS 7 TLS/SSL certificate errors) |
 | `HOST` | `0.0.0.0` | Network interface bind address |
+| `MAX_PREBUFFER_TRACKS` | `3` | Maximum upcoming queue tracks pre-buffered in the background |
+| `PREBUFFER_YOUTUBE_DELAY_SEC` | `10.0` | Minimum pacing delay (seconds, plus `0–2.5s` jitter) between consecutive YouTube background pre-buffers |
+| `PREBUFFER_MAX_RETRIES` | `3` | Automatic background retry count before marking a failed queue track as `Failed` |
 
 **Linux / macOS example:**
 ```bash
@@ -254,7 +257,7 @@ After an abrupt power loss, you can safely clear leftover temporary files:
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, and v1.3.0 Rolling 5-Track Queue Pre-Buffering, In-Flight Handoff & Zero-Leak Temp Cleanup).
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, v1.3.0 Rolling Queue Pre-Buffering & Zero-Leak Cleanup, v1.3.1 HLS Long-Stream Pipe Deadlock Fix, and v1.4.0 Smart Queue Pacing, Bot-Check Backoff & Retry Visibility).
 
 ---
 

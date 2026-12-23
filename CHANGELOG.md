@@ -2,6 +2,37 @@
 
 All notable changes to **30-Pin Wi-Fi Dock Streamer (Legacy iOS Audio Bridge)** are documented in this file.
 
+## [1.4.0] — 2026-12-24 — Smart Queue Pacing, Bot-Check Backoff & Retry Visibility
+
+### Added
+- **Smart YouTube Pre-Buffer Pacing Scheduler:**
+  - Introduces configurable background pacing (`PREBUFFER_YOUTUBE_DELAY_SEC`, default `10.0s` + `0–2.5s` jitter) between consecutive YouTube pre-buffers and lowers default pre-buffer depth to **`MAX_PREBUFFER_TRACKS = 3`** (env-configurable) to prevent bursting back-to-back YouTube requests and triggering bot checks.
+  - Local library tracks and immediate active playback (`Play Now` / `Next`) bypass background pacing so responsiveness remains instant.
+  - Replaces blocking `time.sleep()` waits with an interruptible `threading.Event` wakeup so `Stop`, `Next`, queue edits, and shutdown respond immediately.
+- **Resilient Bot-Check Backoff & Global Cooldown:**
+  - Classifies `yt-dlp` errors (`bot_check` / `429` vs `network` / `transient` vs `unavailable`).
+  - Applies exponential backoff with jitter (`30s → 90s → 180s` for bot-check/rate-limits; `5s → 15s → 30s` for transient glitches) up to `PREBUFFER_MAX_RETRIES` (default `3`), plus a temporary global YouTube background cooldown so subsequent queued YouTube tracks do not hammer YouTube during a rate-limit window.
+  - Prevents active playback from immediately double-hammering YouTube on a bot-check error and surfaces a clear rate-limit message in `last_error`.
+- **Queue Retry Visibility & Manual `↻ Retry` on `/remote`:**
+  - Exposes `"retrying"` and `"failed"` in `buffer_status` (along with `retry_count`, `max_retries`, `retry_in_sec`, and `buffer_error`) instead of masking failed tracks as `"queued"`.
+  - Adds **`🔄 Retrying (1/3 · 24s)`** and **`⚠ Failed`** pills, concise error hints, header counts (`Ready · Retrying · Failed`), and a one-tap **`↻ Retry`** button (`POST /api/command` with `action: "retry_queue"`) on queue cards.
+
+### Fixed
+- **Silent Queue Failures on YouTube Bot-Check:** Tracks failing background pre-buffer no longer appear permanently stuck on `queued`; they gracefully enter timed backoff with visible countdowns and clear final status if retries are exhausted.
+
+---
+
+## [1.3.1] — 2026-12-24 — Fix HLS Long-Stream Freeze (Windows 4KB `stderr` Pipe Deadlock)
+
+### Fixed
+- **HLS Mid-Stream Freeze (~8 min mark on Windows):** Eliminated `stderr=subprocess.PIPE` in `HlsStreamJob` for both `yt-dlp` and `ffmpeg`. Previously, undrained `yt-dlp` progress lines filled the 4 KB Windows pipe buffer after ~60 seconds of downloading (~123 segments / ~8:12 of audio), blocking `yt-dlp` and starving `ffmpeg`. `HlsStreamJob` now writes `stderr` to session-scoped log files (`yt_stderr.log`, `ff_stderr.log`) inside the temporary HLS folder (auto-closed and deleted on session close) and passes `--no-progress` to `yt-dlp`.
+- **Atomic HLS Playlist Updates:** Added `-hls_flags temp_file` (`delete_segments+temp_file` for live streams) so `ffmpeg` writes `index.m3u8.tmp` and atomically replaces `index.m3u8`, preventing iOS 7 Safari from ever reading a half-written playlist.
+
+### Improved
+- **Long-Mix & 24/7 Live Resilience:** Increased `yt-dlp` HLS flags to `--retries 10`, `--fragment-retries 10`, and `--socket-timeout 20`.
+
+---
+
 ## [1.3.0] — 2026-12-23 — Rolling Queue Pre-Buffering, In-Flight Handoff & Zero-Leak Temp Cleanup
 
 ### Added

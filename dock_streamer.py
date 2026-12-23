@@ -61,8 +61,27 @@ STREAM_CHUNK_SIZE = 32768  # 32 KB buffer for subprocess pipes
 WAV_BYTES_PER_SEC = 176400  # 16-bit (2 bytes) * 2 channels * 44100 Hz
 WAV_SIZE_THRESHOLD_BYTES = 600 * 1_000_000  # 600 MB (~56.7 minutes) -> > 600 MB uses HLS-AAC stream
 MP3_BITRATE = "320k"
-MAX_PREBUFFER_TRACKS = 5  # Rolling background pre-buffer depth for upcoming queue tracks
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        return max(minimum, float(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_PREBUFFER_TRACKS = _env_int("MAX_PREBUFFER_TRACKS", 3, minimum=1)  # Rolling background pre-buffer depth
 MAX_PREBUFFER_BYTES = 1_500_000_000  # 1.5 GB total safety cap for queued pre-buffered WAVs
+PREBUFFER_YOUTUBE_DELAY_SEC = _env_float("PREBUFFER_YOUTUBE_DELAY_SEC", 10.0, minimum=0.0)  # Pacing gap between YT bg fetches
+PREBUFFER_YOUTUBE_JITTER_SEC = 2.5  # Random extra jitter (0..2.5s) to avoid burst patterns
+PREBUFFER_MAX_RETRIES = _env_int("PREBUFFER_MAX_RETRIES", 3, minimum=0)  # Background retries before marking failed
+PREBUFFER_BOT_BACKOFF_SECS = (30.0, 90.0, 180.0)
+PREBUFFER_TRANSIENT_BACKOFF_SECS = (5.0, 15.0, 30.0)
 OFFLINE_AUTOCLEAR_SEC = 180.0  # Auto-clear queue & Temp (keep silence.wav only) if all clients offline >= 3 min
 
 
@@ -276,6 +295,27 @@ def _yt_dlp_base_args(yt_dlp_bin: str) -> List[str]:
     return cmd
 
 
+def _classify_yt_error(exc: Optional[Exception]) -> tuple[str, str]:
+    """Classify yt-dlp/ffmpeg error into (category, concise_user_reason)."""
+    msg = str(exc or "").lower()
+    bot_markers = (
+        "sign in to confirm",
+        "not a bot",
+        "too many requests",
+        "http error 429",
+        "rate-limit",
+        "rate limit",
+        "try again later",
+    )
+    if any(m in msg for m in bot_markers) or re.search(r"\b429\b", msg):
+        return ("bot_check", "YouTube rate-limit / bot check")
+    if "video unavailable" in msg or "private video" in msg or "this video is unavailable" in msg:
+        return ("unavailable", "Video unavailable")
+    if "timed out" in msg or "timeout" in msg or "connection" in msg or "network" in msg:
+        return ("network", "Network timeout")
+    return ("transient", "Temporary decode error")
+
+
 def parse_duration_seconds(duration_text: str) -> Optional[float]:
     """Parse MM:SS or HH:MM:SS into seconds; return None if not a valid timestamp."""
     if not duration_text:
@@ -401,6 +441,10 @@ class HlsStreamJob:
         self.is_live = is_live
         self.hls_dir = TEMP_WAV_DIR / f"hls_{session_id}"
         self.playlist_path = self.hls_dir / "index.m3u8"
+        self._yt_err_path = self.hls_dir / "yt_stderr.log"
+        self._ff_err_path = self.hls_dir / "ff_stderr.log"
+        self._yt_err_fp: Optional[Any] = None
+        self._ff_err_fp: Optional[Any] = None
         self.yt_proc: Optional[subprocess.Popen] = None
         self.ffmpeg_proc: Optional[subprocess.Popen] = None
         self._closed = False
@@ -409,6 +453,25 @@ class HlsStreamJob:
     def is_closed(self) -> bool:
         with self._lock:
             return self._closed
+
+    def _close_log_files(self) -> None:
+        for attr in ("_ff_err_fp", "_yt_err_fp"):
+            fp = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+
+    def _read_stderr_tail(self, path: Path, max_chars: int = 300) -> str:
+        try:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+                return text[-max_chars:]
+        except OSError:
+            pass
+        return ""
 
     def start(self) -> None:
         ffmpeg_bin = shutil.which("ffmpeg")
@@ -437,9 +500,9 @@ class HlsStreamJob:
             "4",
         ]
         if self.is_live:
-            hls_output_args.extend(["-hls_list_size", "8", "-hls_flags", "delete_segments"])
+            hls_output_args.extend(["-hls_list_size", "8", "-hls_flags", "delete_segments+temp_file"])
         else:
-            hls_output_args.extend(["-hls_playlist_type", "event"])
+            hls_output_args.extend(["-hls_playlist_type", "event", "-hls_flags", "temp_file"])
         hls_output_args.extend(["-hls_segment_filename", seg_pattern, str(self.playlist_path)])
 
         if source == "local":
@@ -453,17 +516,20 @@ class HlsStreamJob:
                 "-i",
                 str(audio_path),
             ] + hls_output_args
+            ff_err_fp = open(self._ff_err_path, "wb")
             ff_proc = subprocess.Popen(
                 ffmpeg_cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=ff_err_fp,
                 **popen_extra,
             )
             with self._lock:
                 if self._closed:
                     kill_process_tree(ff_proc)
+                    ff_err_fp.close()
                     return
+                self._ff_err_fp = ff_err_fp
                 self.ffmpeg_proc = ff_proc
             logger.info("Started HLS-AAC (local): %s (PID %s)", audio_path.name, ff_proc.pid)
 
@@ -474,52 +540,67 @@ class HlsStreamJob:
             safe_url = validate_youtube_url(target)
 
             # Prefer WebM/Opus (always streamable over pipe:0 with header at start of file!)
+            # --no-progress + file-backed stderr eliminates Windows 4KB pipe deadlock on long mixes!
             yt_cmd = _yt_dlp_base_args(yt_dlp_bin) + [
                 "-f",
                 "bestaudio[ext=webm]/bestaudio/best",
                 "--no-playlist",
                 "--no-part",
+                "--no-progress",
                 "--retries",
-                "3",
+                "10",
                 "--fragment-retries",
-                "3",
+                "10",
+                "--socket-timeout",
+                "20",
                 "--no-warnings",
                 "-o",
                 "-",
                 "--",
                 safe_url,
             ]
-            yt_proc = subprocess.Popen(
-                yt_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=STREAM_CHUNK_SIZE,
-                **popen_extra,
-            )
-            ffmpeg_cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                "pipe:0",
-            ] + hls_output_args
-            ff_proc = subprocess.Popen(
-                ffmpeg_cmd,
-                stdin=yt_proc.stdout,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                **popen_extra,
-            )
-            if yt_proc.stdout is not None:
-                yt_proc.stdout.close()
+            yt_err_fp = open(self._yt_err_path, "wb")
+            ff_err_fp = open(self._ff_err_path, "wb")
+            try:
+                yt_proc = subprocess.Popen(
+                    yt_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=yt_err_fp,
+                    bufsize=STREAM_CHUNK_SIZE,
+                    **popen_extra,
+                )
+                ffmpeg_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                ] + hls_output_args
+                ff_proc = subprocess.Popen(
+                    ffmpeg_cmd,
+                    stdin=yt_proc.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=ff_err_fp,
+                    **popen_extra,
+                )
+                if yt_proc.stdout is not None:
+                    yt_proc.stdout.close()
+            except Exception:
+                yt_err_fp.close()
+                ff_err_fp.close()
+                raise
             with self._lock:
                 if self._closed:
                     kill_process_tree(ff_proc)
                     kill_process_tree(yt_proc)
+                    yt_err_fp.close()
+                    ff_err_fp.close()
                     return
+                self._yt_err_fp = yt_err_fp
+                self._ff_err_fp = ff_err_fp
                 self.yt_proc = yt_proc
                 self.ffmpeg_proc = ff_proc
             logger.info(
@@ -549,21 +630,9 @@ class HlsStreamJob:
                     pass
             with self._lock:
                 ff_p = self.ffmpeg_proc
-                yt_p = self.yt_proc
             if ff_p is not None and ff_p.poll() is not None:
-                # ffmpeg exited early; collect stderr for clear diagnostics
-                ff_err = ""
-                yt_err = ""
-                if ff_p.stderr is not None:
-                    try:
-                        ff_err = ff_p.stderr.read().decode("utf-8", "replace").strip()
-                    except OSError:
-                        pass
-                if yt_p is not None and yt_p.stderr is not None:
-                    try:
-                        yt_err = yt_p.stderr.read().decode("utf-8", "replace").strip()
-                    except OSError:
-                        pass
+                yt_err = self._read_stderr_tail(self._yt_err_path)
+                ff_err = self._read_stderr_tail(self._ff_err_path)
                 detail = (yt_err or ff_err or "ffmpeg exited before producing HLS segments")[-300:]
                 raise RuntimeError(f"HLS stream failed: {detail}")
             time.sleep(0.15)
@@ -580,6 +649,7 @@ class HlsStreamJob:
             self.yt_proc = None
         kill_process_tree(ff_p)
         kill_process_tree(yt_p)
+        self._close_log_files()
         shutil.rmtree(self.hls_dir, ignore_errors=True)
 
 
@@ -988,11 +1058,19 @@ class DockStateManager:
         # Rolling multi-track sequential queue pre-buffer state (up to MAX_PREBUFFER_TRACKS)
         self._prebuffer_seq: int = 0
         self._prebuffer_wavs: Dict[str, Path] = {}
-        self._prebuffer_modes: Dict[str, str] = {}  # track_id -> "buffering" | "ready" | "mp3_live" | "failed"
+        self._prebuffer_modes: Dict[str, str] = {}  # track_id -> "buffering" | "ready" | "mp3_live" | "retrying" | "failed"
+        self._prebuffer_retry_counts: Dict[str, int] = {}
+        self._prebuffer_next_retry_at: Dict[str, float] = {}
+        self._prebuffer_errors: Dict[str, str] = {}
+        self._prebuffer_manual_retry_ids: set[str] = set()
         self._prebuffer_track_events: Dict[str, threading.Event] = {}
         self._prebuffer_active_track_id: Optional[str] = None
         self._prebuffer_active_job: Optional[WavRenderJob] = None
         self._prebuffer_worker_alive: bool = False
+        self._prebuffer_wakeup = threading.Event()
+        self._last_yt_bg_attempt_at: float = 0.0
+        self._next_yt_delay_sec: float = PREBUFFER_YOUTUBE_DELAY_SEC
+        self._yt_bg_cooldown_until: float = 0.0
 
         # Layer 3: Server-Side WAV Precision Duration Watchdog (pause-aware)
         self._track_duration_sec: float = 0.0
@@ -1003,6 +1081,18 @@ class DockStateManager:
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
 
+    def _clear_prebuffer_track_meta_locked(self, track_id: str) -> None:
+        self._prebuffer_modes.pop(track_id, None)
+        self._prebuffer_retry_counts.pop(track_id, None)
+        self._prebuffer_next_retry_at.pop(track_id, None)
+        self._prebuffer_errors.pop(track_id, None)
+        self._prebuffer_manual_retry_ids.discard(track_id)
+
+    def _compute_next_yt_delay(self) -> float:
+        if PREBUFFER_YOUTUBE_DELAY_SEC <= 0:
+            return 0.0
+        return PREBUFFER_YOUTUBE_DELAY_SEC + random.uniform(0.0, PREBUFFER_YOUTUBE_JITTER_SEC)
+
     def _get_track_buffer_status_locked(self, track_id: str) -> str:
         wav_path = self._prebuffer_wavs.get(track_id)
         if wav_path is not None and wav_path.is_file():
@@ -1012,23 +1102,47 @@ class DockStateManager:
             return "buffering"
         if mode == "mp3_live":
             return "mp3_live"
+        if mode == "retrying":
+            return "retrying"
+        if mode == "failed":
+            return "failed"
         return "queued"
 
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
+            now = time.time()
             enriched_queue: List[Dict[str, Any]] = []
             prebuffered_count = 0
+            retrying_count = 0
+            failed_count = 0
             for item in self.queue:
-                bstat = self._get_track_buffer_status_locked(item["id"])
+                tid = item["id"]
+                bstat = self._get_track_buffer_status_locked(tid)
                 if bstat == "ready":
                     prebuffered_count += 1
-                enriched_queue.append({**item, "buffer_status": bstat})
+                elif bstat == "retrying":
+                    retrying_count += 1
+                elif bstat == "failed":
+                    failed_count += 1
+                retry_count = self._prebuffer_retry_counts.get(tid, 0)
+                next_retry_at = self._prebuffer_next_retry_at.get(tid)
+                retry_in_sec = max(0, int(math.ceil(next_retry_at - now))) if (bstat == "retrying" and next_retry_at) else 0
+                enriched_queue.append(
+                    {
+                        **item,
+                        "buffer_status": bstat,
+                        "retry_count": retry_count,
+                        "max_retries": PREBUFFER_MAX_RETRIES,
+                        "retry_in_sec": retry_in_sec,
+                        "buffer_error": self._prebuffer_errors.get(tid, ""),
+                    }
+                )
 
             head_status = enriched_queue[0]["buffer_status"] if enriched_queue else "idle"
             next_ready = head_status == "ready"
-            next_status = head_status if head_status in ("ready", "buffering", "mp3_live") else "idle"
+            next_status = head_status if head_status in ("ready", "buffering", "mp3_live", "retrying", "failed") else "idle"
             player_online = bool(
-                self._player_last_seen is not None and (time.time() - self._player_last_seen) <= 7.0
+                self._player_last_seen is not None and (now - self._player_last_seen) <= 7.0
             )
             player_armed = bool(player_online and self._player_armed)
             return {
@@ -1040,6 +1154,9 @@ class DockStateManager:
                 "next_ready": next_ready,
                 "next_status": next_status,
                 "prebuffered_count": prebuffered_count,
+                "retrying_count": retrying_count,
+                "failed_count": failed_count,
+                "max_prebuffer_tracks": MAX_PREBUFFER_TRACKS,
                 "repeat_one": self.repeat_one,
                 "last_error": self.last_error,
                 "queue": enriched_queue,
@@ -1283,8 +1400,14 @@ class DockStateManager:
             old_paths = list(self._prebuffer_wavs.values())
             self._prebuffer_wavs.clear()
             self._prebuffer_modes.clear()
+            self._prebuffer_retry_counts.clear()
+            self._prebuffer_next_retry_at.clear()
+            self._prebuffer_errors.clear()
+            self._prebuffer_manual_retry_ids.clear()
+            self._yt_bg_cooldown_until = 0.0
             events = list(self._prebuffer_track_events.values())
             self._prebuffer_track_events.clear()
+        self._prebuffer_wakeup.set()
         for ev in events:
             ev.set()
         if job is not None:
@@ -1307,10 +1430,17 @@ class DockStateManager:
                 p = self._prebuffer_wavs.pop(tid, None)
                 if p is not None:
                     to_unlink.append(p)
-                self._prebuffer_modes.pop(tid, None)
+                self._clear_prebuffer_track_meta_locked(tid)
 
-            for tid in [tid for tid in list(self._prebuffer_modes.keys()) if tid not in valid_ids]:
-                self._prebuffer_modes.pop(tid, None)
+            stale_meta_ids = (
+                set(self._prebuffer_modes.keys())
+                | set(self._prebuffer_retry_counts.keys())
+                | set(self._prebuffer_next_retry_at.keys())
+                | set(self._prebuffer_errors.keys())
+                | set(self._prebuffer_manual_retry_ids)
+            ) - valid_ids
+            for tid in stale_meta_ids:
+                self._clear_prebuffer_track_meta_locked(tid)
 
             if self._prebuffer_active_track_id is not None and self._prebuffer_active_track_id not in valid_ids:
                 self._prebuffer_seq += 1
@@ -1354,17 +1484,21 @@ class DockStateManager:
 
     def shutdown_all(self) -> None:
         self._watchdog_stop.set()
+        self._prebuffer_wakeup.set()
         self.clear_all_to_silence()
 
     def _sync_next_prebuffer(self) -> None:
-        """Ensure the rolling sequential queue pre-buffer worker is active when needed."""
+        """Ensure the rolling sequential queue pre-buffer worker is active and awake when needed."""
         self._prune_prebuffer_cache()
         with self._lock:
             if not self.queue or self.status not in ("playing", "paused"):
+                self._prebuffer_wakeup.set()
                 return
             if self._prebuffer_worker_alive:
+                self._prebuffer_wakeup.set()
                 return
             self._prebuffer_worker_alive = True
+            self._prebuffer_wakeup.clear()
 
         threading.Thread(target=self._prebuffer_queue_worker, daemon=True).start()
 
@@ -1379,12 +1513,13 @@ class DockStateManager:
         return total
 
     def _prebuffer_queue_worker(self) -> None:
-        """Sequentially pre-buffer upcoming queue tracks (up to MAX_PREBUFFER_TRACKS & 1.5GB cap)."""
+        """Sequentially pre-buffer upcoming queue tracks with YouTube pacing, backoff, and global cooldown."""
         try:
             while not self._watchdog_stop.is_set():
                 target_track: Optional[Dict[str, Any]] = None
                 seq = 0
                 ev: Optional[threading.Event] = None
+                wait_for_sec: Optional[float] = None
 
                 with self._lock:
                     if not self.queue or self.status not in ("playing", "paused"):
@@ -1394,6 +1529,9 @@ class DockStateManager:
                         self._prebuffer_worker_alive = False
                         return
 
+                    now = time.time()
+                    earliest_wait: Optional[float] = None
+
                     for candidate in self.queue[:MAX_PREBUFFER_TRACKS]:
                         tid = candidate["id"]
                         existing_wav = self._prebuffer_wavs.get(tid)
@@ -1402,23 +1540,67 @@ class DockStateManager:
                         mode = self._prebuffer_modes.get(tid)
                         if mode in ("mp3_live", "failed"):
                             continue
+
+                        manual_retry = tid in self._prebuffer_manual_retry_ids
+
+                        # Respect per-track backoff window unless user explicitly clicked Retry
+                        if not manual_retry and mode == "retrying":
+                            next_retry_at = self._prebuffer_next_retry_at.get(tid, 0.0)
+                            if now < next_retry_at:
+                                w = next_retry_at - now
+                                earliest_wait = w if earliest_wait is None else min(earliest_wait, w)
+                                continue
+
+                        # Respect YouTube pacing delay & global bot-check cooldown for background fetches
+                        if not manual_retry and candidate["source"] == "youtube":
+                            pacing_ready_at = (
+                                self._last_yt_bg_attempt_at + self._next_yt_delay_sec
+                                if self._last_yt_bg_attempt_at > 0
+                                else 0.0
+                            )
+                            yt_ready_at = max(self._yt_bg_cooldown_until, pacing_ready_at)
+                            if now < yt_ready_at:
+                                w = yt_ready_at - now
+                                earliest_wait = w if earliest_wait is None else min(earliest_wait, w)
+                                continue
+
                         target_track = dict(candidate)
+                        self._prebuffer_manual_retry_ids.discard(tid)
                         self._prebuffer_seq += 1
                         seq = self._prebuffer_seq
                         self._prebuffer_active_track_id = tid
                         self._prebuffer_modes[tid] = "buffering"
                         ev = threading.Event()
                         self._prebuffer_track_events[tid] = ev
-                        self.updated_at = time.time()
+                        self.updated_at = now
                         break
 
                     if target_track is None:
-                        self._prebuffer_worker_alive = False
-                        return
+                        if earliest_wait is not None:
+                            self._prebuffer_wakeup.clear()
+                            wait_for_sec = max(0.2, min(earliest_wait, 60.0))
+                        else:
+                            self._prebuffer_worker_alive = False
+                            return
+
+                if target_track is None:
+                    if wait_for_sec is not None:
+                        self._prebuffer_wakeup.wait(timeout=wait_for_sec)
+                    continue
 
                 tid = target_track["id"]
+                is_youtube = target_track["source"] == "youtube"
                 try:
-                    probe = probe_track_stream_mode(target_track)
+                    probe: Optional[Dict[str, Any]] = None
+                    last_exc: Optional[Exception] = None
+                    ready_path: Optional[Path] = None
+                    cancelled = False
+
+                    try:
+                        probe = probe_track_stream_mode(target_track)
+                    except Exception as exc:
+                        last_exc = exc
+
                     with self._lock:
                         still_needed = (
                             self._prebuffer_seq == seq
@@ -1430,7 +1612,7 @@ class DockStateManager:
                         if not still_needed:
                             continue
 
-                    if probe["stream_mode"] != "WAV":
+                    if probe is not None and probe["stream_mode"] != "WAV":
                         logger.info(
                             "[queue] Skipping WAV disk pre-buffer (%s stream): %s",
                             probe["stream_mode"],
@@ -1438,16 +1620,14 @@ class DockStateManager:
                         )
                         with self._lock:
                             if self._prebuffer_seq == seq:
+                                self._clear_prebuffer_track_meta_locked(tid)
                                 self._prebuffer_modes[tid] = "mp3_live"
                                 self.updated_at = time.time()
                         continue
 
-                    max_attempts = 2 if target_track["source"] == "youtube" else 1
-                    ready_path: Optional[Path] = None
-                    last_exc: Optional[Exception] = None
-
-                    for attempt in range(1, max_attempts + 1):
-                        out_path = TEMP_WAV_DIR / f"queued_{tid}_{seq}_{attempt}.wav"
+                    if probe is not None:
+                        attempt_no = self._prebuffer_retry_counts.get(tid, 0) + 1
+                        out_path = TEMP_WAV_DIR / f"queued_{tid}_{seq}_{attempt_no}.wav"
                         job = WavRenderJob(job_id=seq, track=target_track, output_path=out_path, role="queue")
                         with self._lock:
                             still_needed = (
@@ -1459,29 +1639,24 @@ class DockStateManager:
                             )
                             if not still_needed:
                                 job = None
-                                break
-                            self._prebuffer_active_job = job
+                            else:
+                                self._prebuffer_active_job = job
 
-                        try:
-                            ready_path = job.run()
-                            break
-                        except Exception as exc:
-                            last_exc = exc
-                            if job.is_cancelled():
+                        if job is not None:
+                            try:
+                                ready_path = job.run()
+                            except Exception as exc:
+                                last_exc = exc
+                                cancelled = job.is_cancelled()
                                 ready_path = None
-                                break
-                            if attempt < max_attempts:
-                                logger.warning(
-                                    "[queue] Pre-buffer attempt %d/%d failed for '%s': %s — retrying...",
-                                    attempt,
-                                    max_attempts,
-                                    target_track["title"],
-                                    exc,
-                                )
-                                time.sleep(0.8)
 
+                    finished_at = time.time()
                     with self._lock:
                         self._prebuffer_active_job = None
+                        if is_youtube and not cancelled:
+                            self._last_yt_bg_attempt_at = finished_at
+                            self._next_yt_delay_sec = self._compute_next_yt_delay()
+
                         still_needed = (
                             self._prebuffer_seq == seq
                             and (
@@ -1491,19 +1666,61 @@ class DockStateManager:
                         )
                         if ready_path is not None and ready_path.is_file() and still_needed:
                             self._prebuffer_wavs[tid] = ready_path
+                            self._clear_prebuffer_track_meta_locked(tid)
                             self._prebuffer_modes[tid] = "ready"
-                            self.updated_at = time.time()
+                            if is_youtube:
+                                self._yt_bg_cooldown_until = 0.0
+                            self.updated_at = finished_at
                         else:
                             if ready_path is not None:
                                 _safe_unlink(ready_path)
-                            if self._prebuffer_seq == seq and last_exc is not None:
-                                logger.warning(
-                                    "[queue] Pre-buffer WAV failed for '%s': %s",
-                                    target_track["title"],
-                                    last_exc,
+                            if self._prebuffer_seq == seq and still_needed and not cancelled and last_exc is not None:
+                                err_cat, err_label = _classify_yt_error(last_exc)
+                                retry_num = self._prebuffer_retry_counts.get(tid, 0) + 1
+                                self._prebuffer_retry_counts[tid] = retry_num
+                                self._prebuffer_errors[tid] = err_label
+
+                                can_retry = (
+                                    is_youtube
+                                    and err_cat != "unavailable"
+                                    and retry_num <= PREBUFFER_MAX_RETRIES
                                 )
-                                self._prebuffer_modes[tid] = "failed"
-                                self.updated_at = time.time()
+                                if can_retry:
+                                    backoff_seq = (
+                                        PREBUFFER_BOT_BACKOFF_SECS
+                                        if err_cat == "bot_check"
+                                        else PREBUFFER_TRANSIENT_BACKOFF_SECS
+                                    )
+                                    base_wait = backoff_seq[min(retry_num - 1, len(backoff_seq) - 1)]
+                                    jitter = random.uniform(0.0, min(5.0, base_wait * 0.15)) if base_wait > 0 else 0.0
+                                    wait_sec = base_wait + jitter
+                                    self._prebuffer_next_retry_at[tid] = finished_at + wait_sec
+                                    self._prebuffer_modes[tid] = "retrying"
+                                    if err_cat == "bot_check":
+                                        self._yt_bg_cooldown_until = max(
+                                            self._yt_bg_cooldown_until,
+                                            finished_at + wait_sec,
+                                        )
+                                    logger.warning(
+                                        "[queue] Pre-buffer failed (%s) for '%s': %s — scheduling retry %d/%d in %.0fs",
+                                        err_cat,
+                                        target_track["title"],
+                                        last_exc,
+                                        retry_num,
+                                        PREBUFFER_MAX_RETRIES,
+                                        wait_sec,
+                                    )
+                                else:
+                                    self._prebuffer_next_retry_at.pop(tid, None)
+                                    self._prebuffer_modes[tid] = "failed"
+                                    logger.warning(
+                                        "[queue] Pre-buffer permanently failed (%s) for '%s' after %d attempt(s): %s",
+                                        err_cat,
+                                        target_track["title"],
+                                        retry_num,
+                                        last_exc,
+                                    )
+                                self.updated_at = finished_at
 
                     self._cleanup_safe()
                 finally:
@@ -1550,7 +1767,7 @@ class DockStateManager:
 
         with self._lock:
             cached = self._prebuffer_wavs.pop(tid, None)
-            self._prebuffer_modes.pop(tid, None)
+            self._clear_prebuffer_track_meta_locked(tid)
             if cached is not None and cached.is_file():
                 ready_src = cached
             elif self._prebuffer_active_track_id == tid:
@@ -1605,7 +1822,7 @@ class DockStateManager:
                 if self._render_seq != seq:
                     return
                 handed_off = self._prebuffer_wavs.pop(tid, None)
-                self._prebuffer_modes.pop(tid, None)
+                self._clear_prebuffer_track_meta_locked(tid)
                 if handed_off is not None and handed_off.is_file():
                     target_current = TEMP_WAV_DIR / f"current_{tid}_{seq}.wav"
                     try:
@@ -1678,6 +1895,9 @@ class DockStateManager:
                 if self._render_seq != seq or hls_job.is_closed():
                     hls_job.close()
                     return
+                if track["source"] == "youtube":
+                    self._last_yt_bg_attempt_at = time.time()
+                    self._next_yt_delay_sec = self._compute_next_yt_delay()
                 self.stream_mode = "HLS-AAC"
                 self.stream_url = f"/stream/hls/{hls_job.session_id}/index.m3u8"
                 self._ready_wav_path = None
@@ -1692,7 +1912,7 @@ class DockStateManager:
             self._sync_next_prebuffer()
             return
 
-        # WAV render with transparent 1x auto-retry for YouTube transient hiccups
+        # WAV render with transparent 1x auto-retry for transient YouTube hiccups (skip double-hammer on bot-check)
         max_attempts = 2 if track["source"] == "youtube" else 1
         ready_path: Optional[Path] = None
         last_exc: Optional[Exception] = None
@@ -1712,6 +1932,9 @@ class DockStateManager:
                 last_exc = exc
                 if job.is_cancelled():
                     return
+                err_cat, _ = _classify_yt_error(exc)
+                if err_cat in ("bot_check", "unavailable"):
+                    break
                 if attempt < max_attempts:
                     logger.warning(
                         "[current] WAV decode attempt %d/%d failed for '%s': %s — auto-retrying...",
@@ -1723,12 +1946,22 @@ class DockStateManager:
                     time.sleep(0.8)
 
         if ready_path is None:
-            logger.error("Failed to render WAV for '%s': %s", track["title"], last_exc)
+            err_cat, err_label = _classify_yt_error(last_exc)
+            logger.error("Failed to render WAV for '%s' (%s): %s", track["title"], err_cat, last_exc)
             with self._lock:
                 if self._render_seq == seq:
+                    if track["source"] == "youtube":
+                        now = time.time()
+                        self._last_yt_bg_attempt_at = now
+                        self._next_yt_delay_sec = self._compute_next_yt_delay()
+                        if err_cat == "bot_check":
+                            self._yt_bg_cooldown_until = max(self._yt_bg_cooldown_until, now + PREBUFFER_BOT_BACKOFF_SECS[0])
                     self.status = "error"
                     self.stream_url = ""
-                    self.last_error = "Unable to decode audio track."
+                    if err_cat == "bot_check":
+                        self.last_error = "YouTube rate-limited / bot check — wait a moment and tap Retry."
+                    else:
+                        self.last_error = f"{err_label} — tap Retry."
                     self._active_job = None
                     self.updated_at = time.time()
             return
@@ -1737,6 +1970,10 @@ class DockStateManager:
             if self._render_seq != seq:
                 _safe_unlink(ready_path)
                 return
+            if track["source"] == "youtube":
+                self._last_yt_bg_attempt_at = time.time()
+                self._next_yt_delay_sec = self._compute_next_yt_delay()
+                self._yt_bg_cooldown_until = 0.0
             self._ready_wav_path = ready_path
             self._active_job = None
             self.stream_mode = "WAV"
@@ -1941,6 +2178,25 @@ class DockStateManager:
             self.queue.clear()
             self.updated_at = time.time()
         self.cancel_next_prebuffer()
+        return self.get_state()
+
+    def retry_queue(self, index: Optional[int]) -> Dict[str, Any]:
+        """Reset retry state for a queued track and trigger immediate background pre-buffer retry."""
+        with self._lock:
+            if index is None or index < 0 or index >= len(self.queue):
+                raise HTTPException(status_code=400, detail="Invalid queue index.")
+            track = self.queue[index]
+            tid = track["id"]
+            existing_wav = self._prebuffer_wavs.get(tid)
+            if existing_wav is not None and existing_wav.is_file():
+                return self.get_state()
+            if self._prebuffer_active_track_id == tid:
+                return self.get_state()
+            self._clear_prebuffer_track_meta_locked(tid)
+            self._prebuffer_manual_retry_ids.add(tid)
+            self.updated_at = time.time()
+            logger.info("[queue] Manual pre-buffer retry requested for '%s'", track["title"])
+        self._sync_next_prebuffer()
         return self.get_state()
 
 
@@ -2340,6 +2596,8 @@ async def post_command(cmd: CommandRequest) -> JSONResponse:
         state = dock_state.move_queue(cmd.index, cmd.to_index)
     elif action == "clear_queue":
         state = dock_state.clear_queue()
+    elif action == "retry_queue":
+        state = dock_state.retry_queue(cmd.index)
     elif action == "toggle_repeat_one":
         state = dock_state.toggle_repeat_one()
     elif action == "shuffle_queue":
@@ -3876,6 +4134,31 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     color: #fcd34d;
     border: 1px solid rgba(245, 158, 11, 0.4);
   }
+  .q-retrying {
+    background: rgba(249, 115, 22, 0.18);
+    color: #fdba74;
+    border: 1px solid rgba(249, 115, 22, 0.45);
+  }
+  .q-failed {
+    background: rgba(239, 68, 68, 0.18);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+  }
+  .q-err-hint {
+    color: #fdba74;
+    font-size: 11px;
+  }
+  .q-err-hint.failed {
+    color: #fca5a5;
+  }
+  .btn-retry {
+    border-color: rgba(249, 115, 22, 0.55) !important;
+    color: #fdba74 !important;
+    background: rgba(249, 115, 22, 0.12) !important;
+  }
+  .btn-retry:hover {
+    background: rgba(249, 115, 22, 0.24) !important;
+  }
   .np-label {
     font-size: 10px;
     font-weight: 700;
@@ -4652,8 +4935,18 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     const readyCount = typeof state.prebuffered_count === "number"
       ? state.prebuffered_count
       : queue.filter((q) => q.buffer_status === "ready").length;
-    const readySummary = readyCount > 0 ? ` · ${readyCount} Ready` : "";
-    document.getElementById("queueHeader").textContent = `Up Next Queue (${queue.length}${readySummary})`;
+    const retryingCount = typeof state.retrying_count === "number"
+      ? state.retrying_count
+      : queue.filter((q) => q.buffer_status === "retrying").length;
+    const failedCount = typeof state.failed_count === "number"
+      ? state.failed_count
+      : queue.filter((q) => q.buffer_status === "failed").length;
+    const summaryParts = [];
+    if (readyCount > 0) summaryParts.push(`${readyCount} Ready`);
+    if (retryingCount > 0) summaryParts.push(`${retryingCount} Retrying`);
+    if (failedCount > 0) summaryParts.push(`${failedCount} Failed`);
+    const summaryText = summaryParts.length ? ` · ${summaryParts.join(" · ")}` : "";
+    document.getElementById("queueHeader").textContent = `Up Next Queue (${queue.length}${summaryText})`;
     const qContainer = document.getElementById("queueList");
 
     if (!queue.length) {
@@ -4664,6 +4957,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     qContainer.innerHTML = "";
     queue.forEach((item, idx) => {
       const bstat = item.buffer_status || (idx === 0 ? (state.next_ready ? "ready" : state.next_status) : "queued");
+      const errReason = item.buffer_error || "";
       let nextBadge = "";
       if (bstat === "ready") {
         nextBadge = '<span class="q-pill q-ready">&#9889; Ready</span>';
@@ -4671,24 +4965,43 @@ REMOTE_HTML = r"""<!DOCTYPE html>
         nextBadge = '<span class="q-pill q-buffering">&#9203; Buffering...</span>';
       } else if (bstat === "mp3_live") {
         nextBadge = '<span class="q-pill q-mp3">&#128251; HLS Stream</span>';
+      } else if (bstat === "retrying") {
+        const retryAttempt = item.retry_count || 1;
+        const maxRetries = typeof item.max_retries === "number" ? item.max_retries : 3;
+        const countdown = item.retry_in_sec > 0 ? ` &middot; ${item.retry_in_sec}s` : "";
+        nextBadge = `<span class="q-pill q-retrying" title="${escapeHtml(errReason || "Waiting to retry")}">&#128260; Retrying (${retryAttempt}/${maxRetries}${countdown})</span>`;
+      } else if (bstat === "failed") {
+        nextBadge = `<span class="q-pill q-failed" title="${escapeHtml(errReason || "Pre-buffer failed")}">&#9888; Failed</span>`;
       }
+      const showRetryBtn = bstat === "retrying" || bstat === "failed";
+      const errHintHtml = (showRetryBtn && errReason)
+        ? ` &middot; <span class="q-err-hint ${bstat === "failed" ? "failed" : ""}">${escapeHtml(errReason)}</span>`
+        : "";
+      const retryBtnHtml = showRetryBtn
+        ? '<button class="btn btn-sm btn-retry" type="button" data-act="retry" title="Retry Pre-Buffer Now">&#8635; Retry</button>'
+        : "";
+
       const card = document.createElement("div");
       card.className = "card";
       card.innerHTML = `
         <div class="meta">
           <div class="title">${idx + 1}. ${escapeHtml(item.title)}${nextBadge}</div>
-          <div class="sub">${escapeHtml(item.artist)} &middot; ${escapeHtml(item.duration || item.source.toUpperCase())}</div>
+          <div class="sub">${escapeHtml(item.artist)} &middot; ${escapeHtml(item.duration || item.source.toUpperCase())}${errHintHtml}</div>
         </div>
         <div class="actions">
-          <button class="btn btn-sm" type="button" title="Move Up" ${idx === 0 ? "disabled" : ""}>&#9650;</button>
-          <button class="btn btn-sm" type="button" title="Move Down" ${idx === queue.length - 1 ? "disabled" : ""}>&#9660;</button>
-          <button class="btn btn-sm" type="button" title="Remove">&#10005;</button>
+          ${retryBtnHtml}
+          <button class="btn btn-sm" type="button" data-act="up" title="Move Up" ${idx === 0 ? "disabled" : ""}>&#9650;</button>
+          <button class="btn btn-sm" type="button" data-act="down" title="Move Down" ${idx === queue.length - 1 ? "disabled" : ""}>&#9660;</button>
+          <button class="btn btn-sm" type="button" data-act="del" title="Remove">&#10005;</button>
         </div>
       `;
-      const [upBtn, downBtn, delBtn] = card.querySelectorAll("button");
-      upBtn.onclick = () => sendCmd({ action: "move_queue", index: idx, to_index: idx - 1 });
-      downBtn.onclick = () => sendCmd({ action: "move_queue", index: idx, to_index: idx + 1 });
-      delBtn.onclick = () => sendCmd({ action: "remove_queue", index: idx });
+      const retryBtn = card.querySelector('[data-act="retry"]');
+      if (retryBtn) {
+        retryBtn.onclick = () => sendCmd({ action: "retry_queue", index: idx });
+      }
+      card.querySelector('[data-act="up"]').onclick = () => sendCmd({ action: "move_queue", index: idx, to_index: idx - 1 });
+      card.querySelector('[data-act="down"]').onclick = () => sendCmd({ action: "move_queue", index: idx, to_index: idx + 1 });
+      card.querySelector('[data-act="del"]').onclick = () => sendCmd({ action: "remove_queue", index: idx });
       qContainer.appendChild(card);
     });
   }
