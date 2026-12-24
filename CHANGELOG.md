@@ -2,6 +2,17 @@
 
 All notable changes to **30-Pin Wi-Fi Dock Streamer (Legacy iOS Audio Bridge)** are documented in this file.
 
+## [1.4.1] — 2026-12-24 — Native `.opus` Library Support & Automatic Local Cache Lookup
+
+### Added
+- **Native `.opus` Support in Local Library:** Added `.opus` to `SUPPORTED_AUDIO_EXTENSIONS` (`.flac`, `.wav`, `.m4a`, `.opus`, `.mp3`), allowing existing local Opus caches and collections to appear in `/remote` and stream bit-perfect 16-bit/44.1kHz WAV (or HLS for >56 min) to the 30-pin dock.
+- **Automatic Local Cache Lookup Before YouTube (`find_local_cached_audio`):**
+  - Before invoking `yt-dlp` for a YouTube track (from **DJ Lumei** or **YouTube Search**), the server checks `MUSIC_LIBRARY_DIR` for an already-cached local match using high-precision normalized matching (exact stem match or strict >=70% token-overlap match) with quality preference (`.flac > .wav > .m4a > .opus > .mp3`).
+  - On a cache hit, the track seamlessly plays from disk with **0 YouTube requests**, bypassing YouTube pacing delays and bot-check exposure, and surfaces `LOCAL CACHE (<FMT>)` + a toast indicator on `/remote`.
+  - Configurable via `ENABLE_LOCAL_CACHE_LOOKUP` (default `1`).
+
+---
+
 ## [1.4.0] — 2026-12-24 — Smart Queue Pacing, Bot-Check Backoff & Retry Visibility
 
 ### Added

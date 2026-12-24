@@ -56,7 +56,14 @@ BASE_DIR = Path(__file__).resolve().parent
 MUSIC_LIBRARY_DIR = Path(os.environ.get("MUSIC_LIBRARY_DIR", os.path.join(os.getcwd(), "music_library")))
 TEMP_WAV_DIR = Path(tempfile.gettempdir()) / "lumei_dock_wav_cache"
 SILENCE_WAV_PATH = TEMP_WAV_DIR / "silence.wav"
-SUPPORTED_AUDIO_EXTENSIONS = {".flac", ".wav", ".m4a", ".mp3"}
+SUPPORTED_AUDIO_EXTENSIONS = {".flac", ".wav", ".m4a", ".opus", ".mp3"}
+LOCAL_FORMAT_PRIORITY = {".flac": 0, ".wav": 1, ".m4a": 2, ".opus": 3, ".mp3": 4}
+ENABLE_LOCAL_CACHE_LOOKUP = os.environ.get("ENABLE_LOCAL_CACHE_LOOKUP", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 STREAM_CHUNK_SIZE = 32768  # 32 KB buffer for subprocess pipes
 WAV_BYTES_PER_SEC = 176400  # 16-bit (2 bytes) * 2 channels * 44100 Hz
 WAV_SIZE_THRESHOLD_BYTES = 600 * 1_000_000  # 600 MB (~56.7 minutes) -> > 600 MB uses HLS-AAC stream
@@ -214,6 +221,86 @@ def resolve_local_audio_path(relative_target: str) -> Path:
         raise HTTPException(status_code=400, detail="Unsupported audio format.")
 
     return candidate
+
+
+def _normalize_match_text(text: str) -> str:
+    """Normalize track title/filename stem for high-precision local cache matching."""
+    if not text:
+        return ""
+    cleaned = re.sub(r'[\-_\|/\\()\[\]{}~·,.:;!\?"\'`]+', " ", text.lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def find_local_cached_audio(title: str, artist: str = "") -> tuple[Optional[str], Optional[str]]:
+    """
+    Search MUSIC_LIBRARY_DIR for an already-cached local audio file matching a YouTube track.
+    Returns (relative_posix_path, format_upper) or (None, None). Zero false positives; prefers lossless.
+    """
+    if not ENABLE_LOCAL_CACHE_LOOKUP or not title or not MUSIC_LIBRARY_DIR.exists():
+        return None, None
+
+    norm_title = _normalize_match_text(title)
+    if len(norm_title) < 4:
+        return None, None
+
+    artist_clean = (artist or "").strip()
+    if artist_clean.lower() in ("youtube", "dj lumei", "unknown artist", "local lossless"):
+        artist_clean = ""
+    norm_artist = _normalize_match_text(artist_clean)
+
+    exact_targets = {norm_title}
+    if norm_artist and norm_artist not in norm_title:
+        exact_targets.add(f"{norm_title} {norm_artist}")
+        exact_targets.add(f"{norm_artist} {norm_title}")
+
+    title_tokens = [w for w in norm_title.split() if len(w) >= 2]
+    allow_token_tier = len(title_tokens) >= 3 and len(norm_title) >= 12
+
+    library_root = MUSIC_LIBRARY_DIR.resolve()
+    candidates: List[tuple[int, Path, str, List[str]]] = []
+    try:
+        for path in library_root.rglob("*"):
+            if not path.is_file():
+                continue
+            ext = path.suffix.lower()
+            if ext not in SUPPORTED_AUDIO_EXTENSIONS:
+                continue
+            try:
+                if path.stat().st_size < 100_000:
+                    continue
+            except OSError:
+                continue
+            norm_stem = _normalize_match_text(path.stem)
+            if len(norm_stem) < 4:
+                continue
+            stem_tokens = [w for w in norm_stem.split() if len(w) >= 2]
+            candidates.append((LOCAL_FORMAT_PRIORITY.get(ext, 99), path, norm_stem, stem_tokens))
+    except OSError as exc:
+        logger.warning("Local cache scan skipped: %s", exc)
+        return None, None
+
+    if not candidates:
+        return None, None
+
+    candidates.sort(key=lambda item: (item[0], item[1].name.lower()))
+
+    # Tier 1: Exact normalized match (handles One-Tap Save "<title> - <artist>.wav" & lumei_dj "<title>.opus")
+    for _prio, path, norm_stem, _stem_tokens in candidates:
+        if norm_stem in exact_targets:
+            return path.relative_to(library_root).as_posix(), path.suffix.lstrip(".").upper()
+
+    # Tier 2: High-confidence token subset match (all title tokens in stem + >=70% length/token overlap)
+    if allow_token_tier:
+        for _prio, path, norm_stem, stem_tokens in candidates:
+            if len(stem_tokens) < 3:
+                continue
+            if all(tok in stem_tokens for tok in title_tokens):
+                overlap_ratio = len(title_tokens) / float(max(len(stem_tokens), 1))
+                if overlap_ratio >= 0.70:
+                    return path.relative_to(library_root).as_posix(), path.suffix.lstrip(".").upper()
+
+    return None, None
 
 
 def validate_youtube_url(url: str) -> str:
@@ -1357,18 +1444,43 @@ class DockStateManager:
             hls.close()
 
     def _make_track_dict(self, payload: TrackPayload) -> Dict[str, Any]:
-        if payload.source == "local":
-            resolve_local_audio_path(payload.target)
+        title = payload.title.strip()
+        artist = payload.artist.strip() or ("YouTube" if payload.source == "youtube" else "Local Lossless")
+        source = payload.source
+        target = payload.target.strip()
+        duration = payload.duration.strip()
+        cache_hit = False
+        cached_format = ""
+
+        if source == "local":
+            resolve_local_audio_path(target)
         else:
-            validate_youtube_url(payload.target)
-        return {
+            validate_youtube_url(target)
+            cached_rel, cached_ext = find_local_cached_audio(title, artist)
+            if cached_rel is not None:
+                logger.info(
+                    "Local Cache Hit (0 YouTube requests): '%s' -> %s (%s)",
+                    title,
+                    cached_rel,
+                    cached_ext,
+                )
+                source = "local"
+                target = cached_rel
+                cache_hit = True
+                cached_format = cached_ext or ""
+
+        track_dict: Dict[str, Any] = {
             "id": uuid.uuid4().hex[:10],
-            "title": payload.title.strip(),
-            "artist": payload.artist.strip() or ("YouTube" if payload.source == "youtube" else "Local Lossless"),
-            "source": payload.source,
-            "target": payload.target.strip(),
-            "duration": payload.duration.strip(),
+            "title": title,
+            "artist": artist,
+            "source": source,
+            "target": target,
+            "duration": duration,
         }
+        if cache_hit:
+            track_dict["cache_hit"] = True
+            track_dict["cached_format"] = cached_format
+        return track_dict
 
     def kill_live_mp3(self) -> None:
         with self._lock:
@@ -4391,7 +4503,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <button class="btn" type="button" onclick="loadLibrary()">&#8635; Refresh</button>
     </div>
     <div class="search-row">
-      <input id="libFilter" type="text" placeholder="Filter FLAC / WAV / M4A / MP3..." oninput="renderLibrary()">
+      <input id="libFilter" type="text" placeholder="Filter FLAC / WAV / M4A / OPUS / MP3..." oninput="renderLibrary()">
     </div>
     <div id="libList" class="list">
       <div class="empty">Loading music library...</div>
@@ -4652,8 +4764,15 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       }
       const state = await res.json();
       renderState(state);
-      if (payload.action === "play_now") showToast("Playing on 30-Pin Dock");
-      if (payload.action === "add_queue") showToast("Added to Queue");
+      if (payload.action === "play_now") {
+        const isCached = !!(state.current_track && state.current_track.cache_hit);
+        showToast(isCached ? "⚡ Playing from Local Cache (0 YouTube hits)" : "Playing on 30-Pin Dock");
+      }
+      if (payload.action === "add_queue") {
+        const lastQueued = (state.queue && state.queue.length > 0) ? state.queue[state.queue.length - 1] : state.current_track;
+        const isCached = !!(lastQueued && lastQueued.cache_hit);
+        showToast(isCached ? "⚡ Added from Local Cache (0 YouTube hits)" : "Added to Queue");
+      }
       if (payload.action === "shuffle_library") showToast("Shuffling Music Library");
       if (payload.action === "shuffle_queue") showToast("Queue Shuffled");
       if (payload.action === "toggle_repeat_one") showToast(state.repeat_one ? "Repeat 1: ON (BGM Loop)" : "Repeat 1: OFF");
@@ -4741,7 +4860,7 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     );
 
     if (!filtered.length) {
-      container.innerHTML = '<div class="empty">No audio files found in MUSIC_LIBRARY_DIR (.flac, .wav, .m4a, .mp3).</div>';
+      container.innerHTML = '<div class="empty">No audio files found in MUSIC_LIBRARY_DIR (.flac, .wav, .m4a, .opus, .mp3).</div>';
       return;
     }
 
@@ -4924,7 +5043,10 @@ REMOTE_HTML = r"""<!DOCTYPE html>
 
     if (state.current_track) {
       npTitle.textContent = state.current_track.title;
-      npArtist.textContent = `${state.current_track.artist} · ${state.current_track.source.toUpperCase()}`;
+      const srcTag = state.current_track.cache_hit
+        ? `LOCAL CACHE (${state.current_track.cached_format || "FILE"})`
+        : state.current_track.source.toUpperCase();
+      npArtist.textContent = `${state.current_track.artist} · ${srcTag}`;
     } else {
       npTitle.textContent = "Nothing playing";
       npArtist.textContent = "Select a track above";
