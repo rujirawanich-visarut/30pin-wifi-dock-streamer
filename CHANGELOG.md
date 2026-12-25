@@ -2,6 +2,31 @@
 
 All notable changes to **30-Pin Wi-Fi Dock Streamer (Legacy iOS Audio Bridge)** are documented in this file.
 
+## [1.5.0] — 2026-12-25 — Vintage Analog Hi-Fi Deck Display (`/display`), 3-Mode Visualizers, Quick Add & 3-Mode Volume Normalization
+
+### Added
+- **Vintage Analog Hi-Fi Deck Display (`GET /display` — Zero Audio Streaming):**
+  - Brushed dark-aluminum & champagne-gold '80s–'90s stereo monitor designed for Tablets, Smart TVs, and Host Laptops (never pulls `/stream/*` audio — playback stays 100% on `/player`).
+  - **Real Stereo L/R RMS VU Meters (`GET /api/display/vu`):** Pure Python stdlib (`wave`, `array('h')`, `math` — zero `audioop`, Python 3.12/3.13+ safe) computing 10 Hz stereo L/R RMS envelopes in a non-blocking daemon thread with `-4 dB` soft-knee calibration, 60fps analog ballistics, and red `PEAK` LEDs (`> 0 dB`). Falls back to Gentle Analog Simulation in `HLS-AAC` mode.
+  - **3-Mode Visualization Switcher (`V` key + Header Pill + `localStorage`):**
+    1. **Analog VU Meters** (dual warm-amber curved scales `-20..+3 dB` + `PEAK` LEDs)
+    2. **VFD Spectrum Analyzer** ('90s 18-bar segmented VFD driven by an 8-band 64-sample Goertzel analyzer + 0.5s gravity Peak Hold)
+    3. **Floating Notes & Warm Particles** (ambient golden bokeh & musical notes reactive to Stereo RMS)
+  - **Zero-Disk Artwork Resolver (`GET /api/display/cover`):** Loads YouTube thumbnails directly (`maxresdefault.jpg` → `hqdefault.jpg`), resolves sibling folder covers (`cover.jpg`/`folder.jpg`/`cover.png`) or in-memory `ffmpeg image2pipe` embedded art (RAM-cached for 1 track), and falls back to a Pure SVG slowly rotating vinyl disc.
+  - **Quick Add / Play Next Bar (`POST /api/display/quick_add`):** Search bar right above the visualizer that checks Local Lossless first (`.flac > .wav > .m4a > .opus > .mp3`), falls back to YouTube Innertube #1 result, and plays immediately if idle or cuts to `queue[0]` (`UP NEXT`) if playing.
+  - **Compact "Suggested Next" Strip (`GET /api/display/suggested`):** Fetches related tracks once per track via YouTube Innertube `/youtubei/v1/next` (RAM-cached up to 30 `video_id`s, zero API keys / zero `yt-dlp`) or samples 4 unqueued local tracks, with one-tap `+` → `✓ QUEUED` cards.
+  - **Interactive Seek Bar, Symbol Controls & Contextual Retry:** Scrubbable amber seek bar (WAV mode), inline `▶/❚❚` & `⏭` symbol buttons, and contextual `↻ RETRY CONNECTION` / `↻ RETRY` buttons (plus `R` shortcut) whenever an HLS/WAV track or Up Next queue item fails.
+  - **Host Laptop Convenience:** Added `--open-display` CLI flag / `AUTO_OPEN_DISPLAY=1` env var, Wake Lock + Fullscreen (`F`), keyboard shortcuts (`V`, `F`, `R`, `Space`, `→`), and `Display URL (TV / Tablet Deck)` startup printout.
+- **3-Mode Coupled-Stereo Volume Normalization (`OFF` → `YT ONLY` → `ALL`):**
+  - Uses fast coupled-stereo `ffmpeg` `dynaudnorm=f=500:g=31:p=0.89:m=10:c=1:b=1` (preserving stereo imaging, ~4× faster than 192 kHz `loudnorm`).
+  - Defaults to `YT ONLY` (`NORMALIZE_MODE=yt_only`): normalizes YouTube & YouTube-cached tracks while keeping true Local Lossless (`.flac`/`.wav`) 100% Bit-Perfect.
+  - Added `🔊 Norm: YT / ALL / OFF` toggle on `/remote` (`action: "cycle_normalize"`) and `NORM -14 LUFS` / `BIT-PERFECT` hardware LED badge on `/display`.
+
+### Verified Invariants
+- `/player` (`PLAYER_HTML`, Strict ES5 + Legacy CSS, `silence.wav` keep-alive, HTTP 206 & HLS router) remained **100% byte-for-byte untouched**.
+
+---
+
 ## [1.4.1] — 2026-12-24 — Native `.opus` Library Support & Automatic Local Cache Lookup
 
 ### Added
