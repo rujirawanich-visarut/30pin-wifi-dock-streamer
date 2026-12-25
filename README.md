@@ -140,10 +140,11 @@ pip3 install -r requirements.txt
 python3 dock_streamer.py
 ```
 
-When it starts, look at the terminal window—it will print **two exact web addresses** for your home Wi-Fi, looking something like this:
+When it starts, look at the terminal window—it will print **three exact web addresses** for your home Wi-Fi, looking something like this:
 ```text
-Player URL (iPhone 4s / Android) : http://192.168.1.100:8080/player
-Remote URL (Main Smartphone)     : http://192.168.1.100:8080/remote
+Player URL  (iPhone 4s / Android) : http://192.168.1.100:8080/player
+Remote URL  (Main Smartphone)     : http://192.168.1.100:8080/remote
+Display URL (TV / Tablet Deck)    : http://192.168.1.100:8080/display
 ```
 
 ---
@@ -162,6 +163,19 @@ Remote URL (Main Smartphone)     : http://192.168.1.100:8080/remote
    - Check the green **`● iPhone 4s`** (player connected) indicator at the top, then pick a mood in **DJ Lumei**, search **YouTube**, or choose a song from **Local Library**—music will start pouring out of your speaker!
 
 ![Remote UI](assets/Remote%20UI.png)
+
+---
+
+## 🎛️ Vintage Analog Hi-Fi Deck Display (`/display`)
+
+Want a classic '80s–'90s stereo faceplate sitting on your **desk laptop, tablet, or Smart TV** while your 30-pin dock plays? Open `http://<LAN_IP>:8080/display` (or launch the server with `--open-display`)—it streams **zero audio** itself so playback stays 100% dedicated to your `/player` device:
+
+![Vintage Analog Hi-Fi Deck Display running on /display](assets/vintage-display-deck.png)
+
+- **3 Switchable Live Visualizers (`V` key):** Toggle between **Dual Warm-Amber Analog VU Meters** (driven by real 10 Hz Stereo L/R RMS & 60 fps needle ballistics + `PEAK` LEDs), a **'90s 18-Bar VFD Spectrum Analyzer**, or **Floating Notes & Warm Particles**.
+- **Album Art & Live Audio Badges:** Shows album cover art (or a spinning vinyl fallback) alongside hardware-style status LEDs (`PCM 16-BIT / 44.1 KHZ`, `NORM -14 LUFS` / `BIT-PERFECT`, and `● DOCK ARMED`).
+- **Quick Add & Suggested Next:** Type any song or link into the top bar to play next immediately (automatically checks your local lossless library first before YouTube), or tap `+` on the **Suggested Next** strip to queue related tracks in one click.
+- **Full Deck Control & Shortcuts:** Scrub the amber timeline, play/pause (`Space`), skip (`→`), save tracks, or go Fullscreen (`F`) with built-in screen Wake Lock.
 
 ---
 
@@ -257,7 +271,7 @@ After an abrupt power loss, you can safely clear leftover temporary files:
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, v1.3.0 Rolling Queue Pre-Buffering & Zero-Leak Cleanup, v1.3.1 HLS Long-Stream Pipe Deadlock Fix, and v1.4.0 Smart Queue Pacing, Bot-Check Backoff & Retry Visibility).
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, v1.3.0–v1.3.1 Rolling Queue Pre-Buffering & HLS Pipe Deadlock Fix, v1.4.0–v1.4.1 Smart Queue Pacing, `.opus` & Local Cache Lookup, and v1.5.0 Vintage Analog Hi-Fi Deck Display & 3-Mode Normalization).
 
 ---
 
