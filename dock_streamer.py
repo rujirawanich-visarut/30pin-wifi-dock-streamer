@@ -53,6 +53,18 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+try:
+    import pychromecast  # type: ignore[import-not-found]
+    import zeroconf as _zeroconf  # type: ignore[import-not-found]
+    from pychromecast.discovery import CastBrowser, SimpleCastListener  # type: ignore[import-not-found]
+    PYCHROMECAST_AVAILABLE = True
+except ImportError:
+    pychromecast = None  # type: ignore[assignment]
+    _zeroconf = None  # type: ignore[assignment]
+    CastBrowser = None  # type: ignore[assignment]
+    SimpleCastListener = None  # type: ignore[assignment]
+    PYCHROMECAST_AVAILABLE = False
+
 # ---------------------------------------------------------------------------
 # Configuration & Constants
 # ---------------------------------------------------------------------------
@@ -60,7 +72,9 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 BASE_DIR = Path(__file__).resolve().parent
 MUSIC_LIBRARY_DIR = Path(os.environ.get("MUSIC_LIBRARY_DIR", os.path.join(os.getcwd(), "music_library")))
-TEMP_WAV_DIR = Path(tempfile.gettempdir()) / "lumei_dock_wav_cache"
+TEMP_WAV_DIR = Path(
+    os.environ.get("LUMEI_TEMP_DIR", str(Path(tempfile.gettempdir()) / "lumei_dock_wav_cache"))
+)
 SILENCE_WAV_PATH = TEMP_WAV_DIR / "silence.wav"
 SUPPORTED_AUDIO_EXTENSIONS = {".flac", ".wav", ".m4a", ".opus", ".mp3"}
 LOCAL_FORMAT_PRIORITY = {".flac": 0, ".wav": 1, ".m4a": 2, ".opus": 3, ".mp3": 4}
@@ -167,6 +181,20 @@ class VibeRequest(BaseModel):
 
 class QuickAddRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=300)
+
+
+class CastSelectRequest(BaseModel):
+    target: str = Field(..., min_length=1, max_length=120)
+
+
+class CastToggleRequest(BaseModel):
+    target: str = Field(..., min_length=1, max_length=120)
+    enabled: bool
+
+
+class CastVolumeRequest(BaseModel):
+    level: float = Field(..., ge=0.0, le=1.0)
+    target: Optional[str] = Field(default=None, max_length=120)
 
 
 # ---------------------------------------------------------------------------
@@ -1672,6 +1700,14 @@ class DockStateManager:
                 "yt_dlp_ok": self._yt_dlp_ok,
                 "player_online": player_online,
                 "player_armed": player_armed,
+                "active_output": cast_manager.get_active_output(),
+                "web_enabled": cast_manager.is_web_enabled(),
+                "active_cast_devices": cast_manager.get_active_cast_list(),
+                "active_outputs_count": cast_manager.get_active_count(),
+                "output_summary": cast_manager.get_output_summary(),
+                "cast_name": cast_manager.get_active_name(),
+                "cast_volume": cast_manager.get_volume(),
+                "cast_available": PYCHROMECAST_AVAILABLE,
                 "updated_at": int(self.updated_at * 1000),
             }
 
@@ -1811,6 +1847,41 @@ class DockStateManager:
                 if self.duration > 0:
                     pos = min(pos, self.duration)
                 self.current_time = pos
+                if self.status == "playing" and pos > 1.0:
+                    self._playback_started_at = time.time() - pos
+                    self._paused_total_sec = 0.0
+
+    def update_cast_telemetry(
+        self,
+        pos: Optional[float] = None,
+        dur: Optional[float] = None,
+        ver: Optional[int] = None,
+    ) -> None:
+        """Update playback current_time & duration from active Google Cast device."""
+        with self._lock:
+            self._remote_last_seen = time.time()
+            if ver is not None and ver != self.track_version_id:
+                return
+            if self.status not in ("playing", "paused"):
+                return
+            if dur is not None and math.isfinite(dur) and dur > 0:
+                self.duration = dur
+            if pos is not None and math.isfinite(pos) and pos >= 0:
+                if self.duration > 0:
+                    pos = min(pos, self.duration)
+                self.current_time = pos
+                if self.status == "playing" and pos > 1.0:
+                    self._playback_started_at = time.time() - pos
+                    self._paused_total_sec = 0.0
+
+    def on_output_switched_to_web(self) -> None:
+        """Bump track_version_id if playing so /player immediately resumes after Cast handoff."""
+        with self._lock:
+            if self.current_track is not None and self.status == "playing" and self.stream_url:
+                self.track_version_id += 1
+                if self._vu_ready:
+                    self._vu_version_id = self.track_version_id
+                self.updated_at = time.time()
 
     def seek(self, position: Optional[float]) -> Dict[str, Any]:
         """Seek playback position in WAV mode and resync Layer-3 WAV Watchdog."""
@@ -1844,7 +1915,10 @@ class DockStateManager:
 
             self.updated_at = now
             logger.info("Seek requested -> %.1fs (seek_id=%s, track=%s)", target, self.seek_id, self.current_track["title"])
-            return self.get_state()
+            state = self.get_state()
+        if cast_manager.is_cast_active():
+            cast_manager.seek(target)
+        return state
 
     def mark_wav_stream_fetched(self) -> None:
         """Snap server watchdog start time to the exact moment iPhone 4s begins fetching WAV."""
@@ -2075,6 +2149,8 @@ class DockStateManager:
 
     def clear_all_to_silence(self) -> None:
         """Clear queue & playback state and wipe Temp cache down to silence.wav only."""
+        if cast_manager.is_cast_active():
+            cast_manager.stop()
         self.kill_active_stream()
         self.cancel_next_prebuffer()
         with self._lock:
@@ -2094,6 +2170,7 @@ class DockStateManager:
     def shutdown_all(self) -> None:
         self._watchdog_stop.set()
         self._prebuffer_wakeup.set()
+        cast_manager.shutdown()
         self.clear_all_to_silence()
 
     def _sync_next_prebuffer(self) -> None:
@@ -2397,8 +2474,11 @@ class DockStateManager:
             with self._lock:
                 promoted_path = self._promote_wav_locked(track, ready_src)
                 promoted_ver = self.track_version_id
+                s_mode = self.stream_mode
+                s_url = self.stream_url
             logger.info("0-Second Promotion from Queue Pre-buffer: %s -> %s", track["title"], promoted_path.name)
             self._start_vu_analysis(promoted_ver, promoted_path)
+            cast_manager.notify_track_ready(track, s_mode, s_url, promoted_ver)
             self._cleanup_safe()
             self._sync_next_prebuffer()
             return
@@ -2468,6 +2548,7 @@ class DockStateManager:
             if promoted and final_path is not None:
                 logger.info("In-Flight Handoff Complete: %s", track["title"])
                 self._start_vu_analysis(handed_ver, final_path)
+                cast_manager.notify_track_ready(track, "WAV", "/stream/current.wav", handed_ver)
                 self._cleanup_safe()
                 self._sync_next_prebuffer()
                 return
@@ -2539,6 +2620,9 @@ class DockStateManager:
                 self.last_error = ""
                 self.track_version_id += 1
                 self.updated_at = time.time()
+                hls_ver = self.track_version_id
+                hls_url = self.stream_url
+            cast_manager.notify_track_ready(track, "HLS-AAC", hls_url, hls_ver)
             self._cleanup_safe()
             self._sync_next_prebuffer()
             return
@@ -2626,6 +2710,7 @@ class DockStateManager:
             ready_ver = self.track_version_id
 
         self._start_vu_analysis(ready_ver, ready_path)
+        cast_manager.notify_track_ready(track, "WAV", "/stream/current.wav", ready_ver)
         self._cleanup_safe()
         self._sync_next_prebuffer()
 
@@ -2700,7 +2785,10 @@ class DockStateManager:
                         self._vu_version_id = self.track_version_id
                     self._reset_playback_timer_locked(self._ready_wav_path)
                     self.updated_at = time.time()
+                    rep_ver = self.track_version_id
+                    rep_track = self.current_track
                     logger.info("Repeat-1 replaying cached WAV: %s", self.current_track["title"])
+                    cast_manager.notify_track_ready(rep_track, "WAV", "/stream/current.wav", rep_ver)
                     return self.get_state()
                 if self.stream_mode == "HLS-AAC" and self._active_hls is not None and not self._active_hls.is_live:
                     self.track_version_id += 1
@@ -2802,9 +2890,16 @@ class DockStateManager:
         if retry_track is not None:
             logger.info("Retrying playback render for track: %s", retry_track["title"])
             self._activate_track(retry_track)
+        elif cast_manager.is_cast_active():
+            if self.status == "paused":
+                cast_manager.pause()
+            elif self.status == "playing":
+                cast_manager.resume()
         return self.get_state()
 
     def stop(self) -> Dict[str, Any]:
+        if cast_manager.is_cast_active():
+            cast_manager.stop()
         self.kill_active_stream()
         self.cancel_next_prebuffer()
         with self._lock:
@@ -2875,6 +2970,490 @@ class DockStateManager:
 
 
 dock_state = DockStateManager()
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Google Cast Manager (Optional pychromecast — Non-Blocking mDNS)
+# ---------------------------------------------------------------------------
+class CastManager:
+    """Thread-safe Multi-Output Broadcast Hub: simultaneous Web Player (Dock) + N Google Cast Speakers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._devices: Dict[str, Dict[str, Any]] = {}
+        self._web_enabled: bool = True
+        self._active_casts: Dict[str, Any] = {}  # uuid -> connected Chromecast
+        self._active_names: Dict[str, str] = {}  # uuid -> friendly_name
+        self._volumes: Dict[str, float] = {}  # uuid -> 0.0..1.0
+        self._scanning: bool = False
+        self._last_scan_at: Optional[float] = None
+        self._last_cast_version_id: int = -1
+        self._last_finished_version_id: int = -1
+        self._poll_stop = threading.Event()
+        self._poll_thread: Optional[threading.Thread] = None
+
+    def is_web_enabled(self) -> bool:
+        with self._lock:
+            return self._web_enabled
+
+    def is_cast_active(self) -> bool:
+        with self._lock:
+            return len(self._active_casts) > 0
+
+    def get_active_count(self) -> int:
+        with self._lock:
+            return (1 if self._web_enabled else 0) + len(self._active_casts)
+
+    def get_active_output(self) -> str:
+        with self._lock:
+            n_cast = len(self._active_casts)
+            if n_cast == 0:
+                return "web" if self._web_enabled else "none"
+            if self._web_enabled or n_cast > 1:
+                return "multi"
+            return next(iter(self._active_casts.keys()))
+
+    def get_active_name(self) -> str:
+        with self._lock:
+            names = list(self._active_names.values())
+            if not names:
+                return "Web Player (Dock)" if self._web_enabled else "Muted"
+            if len(names) == 1 and not self._web_enabled:
+                return names[0]
+            return self.get_output_summary()
+
+    def get_output_summary(self) -> str:
+        with self._lock:
+            n_cast = len(self._active_casts)
+            if self._web_enabled and n_cast == 0:
+                return "Web Dock"
+            if not self._web_enabled and n_cast == 0:
+                return "Muted (0)"
+            if not self._web_enabled and n_cast == 1:
+                return next(iter(self._active_names.values()))
+            if self._web_enabled and n_cast >= 1:
+                return f"Broadcast ({1 + n_cast})"
+            return f"Cast ({n_cast})"
+
+    def get_volume(self) -> float:
+        with self._lock:
+            if not self._active_casts:
+                return 0.5
+            vols = [self._volumes.get(uid, 0.5) for uid in self._active_casts]
+            return round(sum(vols) / float(len(vols)), 2)
+
+    def get_active_cast_list(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "uuid": uid,
+                    "name": self._active_names.get(uid, "Cast"),
+                    "volume": round(self._volumes.get(uid, 0.5), 2),
+                }
+                for uid in self._active_casts
+            ]
+
+    def get_devices_info(self) -> Dict[str, Any]:
+        with self._lock:
+            dev_list = [
+                {
+                    "uuid": d["uuid"],
+                    "name": d["name"],
+                    "model_name": d["model_name"],
+                    "host": d["host"],
+                    "enabled": d["uuid"] in self._active_casts,
+                    "volume": round(self._volumes.get(d["uuid"], 0.5), 2),
+                }
+                for d in sorted(self._devices.values(), key=lambda x: x["name"].lower())
+            ]
+            return {
+                "available": PYCHROMECAST_AVAILABLE,
+                "scanning": self._scanning,
+                "last_scan_at": int(self._last_scan_at * 1000) if self._last_scan_at else None,
+                "web_enabled": self._web_enabled,
+                "active_output": self.get_active_output(),
+                "active_name": self.get_active_name(),
+                "output_summary": self.get_output_summary(),
+                "active_outputs_count": self.get_active_count(),
+                "active_cast_devices": self.get_active_cast_list(),
+                "volume": self.get_volume(),
+                "devices": dev_list,
+            }
+
+    def scan_async(self, timeout: float = 3.5) -> bool:
+        """Trigger non-blocking mDNS scan via CastBrowser (v14 API) in a daemon thread."""
+        if not PYCHROMECAST_AVAILABLE:
+            return False
+        with self._lock:
+            if self._scanning:
+                return False
+            self._scanning = True
+
+        def _worker() -> None:
+            browser = None
+            zconf = None
+            try:
+                logger.info("[cast] Scanning LAN for Google Cast speakers (timeout=%.1fs)...", timeout)
+                zconf = _zeroconf.Zeroconf()
+                listener = SimpleCastListener()
+                browser = CastBrowser(listener, zconf)
+                browser.start_discovery()
+                time.sleep(max(1.5, float(timeout)))
+                raw_devices = dict(browser.devices)
+
+                found: Dict[str, Dict[str, Any]] = {}
+                for uid_obj, info in raw_devices.items():
+                    uid_str = str(uid_obj)
+                    host = str(getattr(info, "host", "") or "")
+                    port = int(getattr(info, "port", 8009) or 8009)
+                    if not host:
+                        continue
+                    found[uid_str] = {
+                        "uuid": uid_str,
+                        "uuid_obj": uid_obj,
+                        "name": str(getattr(info, "friendly_name", "") or "Cast Device"),
+                        "model_name": str(getattr(info, "model_name", "") or "Google Cast"),
+                        "host": host,
+                        "port": port,
+                    }
+
+                with self._lock:
+                    for active_uid in list(self._active_casts.keys()):
+                        if active_uid not in found and active_uid in self._devices:
+                            found[active_uid] = self._devices[active_uid]
+                    self._devices = found
+                    self._last_scan_at = time.time()
+                logger.info("[cast] Scan complete: %d Cast device(s) found.", len(found))
+            except Exception as exc:
+                logger.warning("[cast] mDNS scan warning: %s", exc)
+            finally:
+                if browser is not None:
+                    try:
+                        browser.stop_discovery()
+                    except Exception as exc:
+                        logger.debug("[cast] stop_discovery warning: %s", exc)
+                if zconf is not None:
+                    try:
+                        zconf.close()
+                    except Exception as exc:
+                        logger.debug("[cast] zeroconf close warning: %s", exc)
+                with self._lock:
+                    self._scanning = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def _start_poll_thread_locked(self) -> None:
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            return
+        self._poll_stop.clear()
+        self._poll_thread = threading.Thread(target=self._cast_poll_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _stop_poll_thread(self) -> None:
+        self._poll_stop.set()
+
+    def _cast_poll_loop(self) -> None:
+        """Lightweight 1.2s status sync for Cast volumes, VU/VFD clock & FINISHED auto-advance."""
+        while not self._poll_stop.wait(1.2):
+            with self._lock:
+                casts_snapshot = list(self._active_casts.items())
+                ver = self._last_cast_version_id
+                web_on = self._web_enabled
+            if not casts_snapshot:
+                return
+
+            primary_synced = False
+            all_finished = True
+            any_seen_status = False
+
+            for uid, cc in casts_snapshot:
+                try:
+                    c_status = getattr(cc, "status", None)
+                    if c_status is not None and getattr(c_status, "volume_level", None) is not None:
+                        with self._lock:
+                            self._volumes[uid] = float(c_status.volume_level)
+
+                    mc = cc.media_controller
+                    ms = getattr(mc, "status", None)
+                    if ms is None:
+                        all_finished = False
+                        continue
+                    any_seen_status = True
+                    p_state = str(getattr(ms, "player_state", "") or "").upper()
+                    idle_reason = str(getattr(ms, "idle_reason", "") or "").upper()
+                    cur_t = getattr(ms, "adjusted_current_time", None)
+                    if cur_t is None:
+                        cur_t = getattr(ms, "current_time", None)
+                    dur = getattr(ms, "duration", None)
+
+                    if p_state in ("PLAYING", "PAUSED", "BUFFERING"):
+                        all_finished = False
+                        # Use primary Cast clock when Web Player is off (or offline)
+                        if not primary_synced and (not web_on or not dock_state.get_state().get("player_online")):
+                            primary_synced = True
+                            dock_state.update_cast_telemetry(
+                                pos=float(cur_t) if cur_t is not None else None,
+                                dur=float(dur) if dur is not None else None,
+                                ver=ver if ver > 0 else None,
+                            )
+                    elif not (p_state == "IDLE" and idle_reason == "FINISHED"):
+                        all_finished = False
+                except Exception as exc:
+                    all_finished = False
+                    logger.debug("[cast] Poll sync warning (%s): %s", uid, exc)
+
+            # Auto-advance when Web Player isn't driving playback and all active Casts finished
+            if any_seen_status and all_finished and ver > 0 and (not web_on or not dock_state.get_state().get("player_online")):
+                should_advance = False
+                with self._lock:
+                    if self._last_finished_version_id != ver and self._last_cast_version_id == ver:
+                        self._last_finished_version_id = ver
+                        should_advance = True
+                if should_advance:
+                    logger.info("[cast] All active Cast speaker(s) reported FINISHED (ver=%s) — auto-advancing.", ver)
+                    dock_state.handle_track_ended(ver)
+
+    def _disconnect_cc(self, cc: Optional[Any], quit_app: bool = True) -> None:
+        if cc is None:
+            return
+        if quit_app:
+            try:
+                cc.quit_app()
+            except Exception as exc:
+                logger.debug("[cast] quit_app warning: %s", exc)
+        try:
+            cc.disconnect(timeout=3.0)
+        except Exception as exc:
+            logger.debug("[cast] disconnect warning: %s", exc)
+
+    def _cast_single_play(
+        self,
+        cc: Any,
+        name: str,
+        track: Dict[str, Any],
+        stream_mode: str,
+        stream_url: str,
+        track_version_id: int,
+        start_time: float = 0.0,
+    ) -> None:
+        try:
+            lan_ip = detect_lan_ip()
+            full_url = f"http://{lan_ip}:{PORT}{stream_url}?t={int(time.time() * 1000)}&v={track_version_id}"
+            if stream_mode == "HLS-AAC":
+                content_type = "application/x-mpegURL"
+            elif stream_mode == "MP3-320":
+                content_type = "audio/mpeg"
+            else:
+                content_type = "audio/wav"
+
+            title = track.get("title") or "Untitled"
+            artist = track.get("artist") or ""
+            thumb: Optional[str] = None
+            if track.get("source") == "youtube":
+                vid = extract_youtube_video_id(track.get("target", ""))
+                if vid:
+                    thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            elif track.get("source") == "local":
+                thumb = f"http://{lan_ip}:{PORT}/api/display/cover?v={track_version_id}"
+
+            kwargs: Dict[str, Any] = {
+                "title": title,
+                "thumb": thumb,
+                "metadata": {"metadataType": 3, "title": title, "artist": artist},
+            }
+            if stream_mode == "WAV" and start_time > 1.0:
+                kwargs["current_time"] = float(start_time)
+
+            mc = cc.media_controller
+            mc.play_media(full_url, content_type, **kwargs)
+            mc.block_until_active(timeout=8.0)
+            logger.info("[cast] Broadcasting on %s: %s (%s)", name, title, content_type)
+        except Exception as exc:
+            logger.warning("[cast] Failed to broadcast on %s: %s", name, exc)
+
+    def toggle_output(self, target: str, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable a specific output ('web' or '<cast_uuid>') for simultaneous multi-zone broadcasting."""
+        cleaned = (target or "web").strip()
+        if cleaned.lower() == "web":
+            with self._lock:
+                prev = self._web_enabled
+                self._web_enabled = bool(enabled)
+            if self._web_enabled and not prev:
+                dock_state.on_output_switched_to_web()
+            logger.info("[cast] Output 'Web Player (Dock)' -> %s", "ON" if self._web_enabled else "OFF")
+            return self.get_devices_info()
+
+        if not PYCHROMECAST_AVAILABLE:
+            raise HTTPException(status_code=503, detail="pychromecast is not installed on this server.")
+
+        if not enabled:
+            with self._lock:
+                old_cc = self._active_casts.pop(cleaned, None)
+                old_name = self._active_names.pop(cleaned, cleaned)
+                still_any = len(self._active_casts) > 0
+            if not still_any:
+                self._stop_poll_thread()
+            self._disconnect_cc(old_cc, quit_app=True)
+            logger.info("[cast] Disabled Cast output -> %s", old_name)
+            return self.get_devices_info()
+
+        # Enable this Cast speaker
+        with self._lock:
+            if cleaned in self._active_casts:
+                return self.get_devices_info()
+            entry = self._devices.get(cleaned)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Cast speaker not found. Click Scan and try again.")
+
+        try:
+            cc = pychromecast.get_chromecast_from_host(
+                (
+                    entry["host"],
+                    entry.get("port", 8009),
+                    entry["uuid_obj"],
+                    entry.get("model_name"),
+                    entry.get("name"),
+                ),
+                tries=2,
+                timeout=6.0,
+            )
+            cc.wait(timeout=8.0)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Could not connect to {entry['name']}: {exc}") from exc
+
+        vol = 0.5
+        c_status = getattr(cc, "status", None)
+        if c_status is not None and getattr(c_status, "volume_level", None) is not None:
+            vol = float(c_status.volume_level)
+
+        with self._lock:
+            self._active_casts[cleaned] = cc
+            self._active_names[cleaned] = entry["name"]
+            self._volumes[cleaned] = vol
+            self._start_poll_thread_locked()
+
+        logger.info("[cast] Enabled Cast output -> %s (%s:%s)", entry["name"], entry["host"], entry.get("port", 8009))
+
+        # Join currently playing broadcast immediately!
+        st = dock_state.get_state()
+        if st.get("current_track") and st.get("status") == "playing" and st.get("stream_url"):
+            with self._lock:
+                self._last_cast_version_id = st["track_version_id"]
+                self._last_finished_version_id = -1
+            threading.Thread(
+                target=self._cast_single_play,
+                args=(
+                    cc,
+                    entry["name"],
+                    st["current_track"],
+                    st["stream_mode"],
+                    st["stream_url"],
+                    st["track_version_id"],
+                    float(st.get("current_time") or 0.0),
+                ),
+                daemon=True,
+            ).start()
+        return self.get_devices_info()
+
+    def select_output(self, target: str) -> Dict[str, Any]:
+        """Legacy exclusive-select wrapper (enables target and disables all other outputs)."""
+        cleaned = (target or "web").strip()
+        if cleaned.lower() == "web":
+            with self._lock:
+                active_ids = list(self._active_casts.keys())
+            for uid in active_ids:
+                self.toggle_output(uid, False)
+            return self.toggle_output("web", True)
+
+        self.toggle_output(cleaned, True)
+        with self._lock:
+            other_ids = [uid for uid in list(self._active_casts.keys()) if uid != cleaned]
+        for uid in other_ids:
+            self.toggle_output(uid, False)
+        return self.toggle_output("web", False)
+
+    def notify_track_ready(
+        self,
+        track: Dict[str, Any],
+        stream_mode: str,
+        stream_url: str,
+        track_version_id: int,
+    ) -> None:
+        """Fan out direct LAN audio stream in parallel to ALL ticked Google Cast speakers!"""
+        with self._lock:
+            targets = [(cc, self._active_names.get(uid, "Cast")) for uid, cc in self._active_casts.items()]
+            if not targets or not stream_url:
+                return
+            self._last_cast_version_id = track_version_id
+            self._last_finished_version_id = -1
+
+        for cc, name in targets:
+            threading.Thread(
+                target=self._cast_single_play,
+                args=(cc, name, track, stream_mode, stream_url, track_version_id, 0.0),
+                daemon=True,
+            ).start()
+
+    def _fanout_mc(self, method: str, *args: Any) -> None:
+        with self._lock:
+            ccs = list(self._active_casts.values())
+        for cc in ccs:
+            threading.Thread(target=self._safe_mc, args=(cc, method, *args), daemon=True).start()
+
+    def pause(self) -> None:
+        self._fanout_mc("pause")
+
+    def resume(self) -> None:
+        self._fanout_mc("play")
+
+    def stop(self) -> None:
+        with self._lock:
+            self._last_cast_version_id = -1
+        self._fanout_mc("stop")
+
+    def seek(self, position: float) -> None:
+        self._fanout_mc("seek", position)
+
+    def _safe_mc(self, cc: Any, method: str, *args: Any) -> None:
+        try:
+            getattr(cc.media_controller, method)(*args)
+        except Exception as exc:
+            logger.debug("[cast] media_controller.%s warning: %s", method, exc)
+
+    def set_volume(self, level: float, target: Optional[str] = None) -> Dict[str, Any]:
+        clamped = max(0.0, min(1.0, float(level)))
+        with self._lock:
+            if not self._active_casts:
+                raise HTTPException(status_code=400, detail="No Google Cast output is currently active.")
+            if target:
+                cc = self._active_casts.get(target)
+                if cc is None:
+                    raise HTTPException(status_code=404, detail="Cast speaker is not active.")
+                pairs = [(target, cc)]
+            else:
+                pairs = list(self._active_casts.items())
+            for uid, _ in pairs:
+                self._volumes[uid] = clamped
+
+        for uid, cc in pairs:
+            try:
+                cc.set_volume(clamped)
+            except Exception as exc:
+                logger.warning("[cast] set_volume warning (%s): %s", uid, exc)
+        return {"volume": round(clamped, 2), "target": target or "all", "active_cast_devices": self.get_active_cast_list()}
+
+    def shutdown(self) -> None:
+        self._stop_poll_thread()
+        with self._lock:
+            ccs = list(self._active_casts.values())
+            self._active_casts.clear()
+            self._active_names.clear()
+        for cc in ccs:
+            self._disconnect_cc(cc, quit_app=True)
+
+
+cast_manager = CastManager()
 
 
 # ---------------------------------------------------------------------------
@@ -3206,6 +3785,7 @@ async def lifespan(_app: FastAPI):
     _cleanup_old_wav_files(keep_paths=None)
     SILENCE_WAV_PATH.write_bytes(SILENT_WAV_BYTES)
     dock_state.start_watchdog()
+    cast_manager.scan_async(timeout=3.5)
     yield
     logger.info("Shutting down 30-Pin Wi-Fi Dock Streamer — terminating active jobs and temp files...")
     dock_state.shutdown_all()
@@ -3229,15 +3809,58 @@ async def get_state(
     client: Optional[str] = Query(default=None),
     armed: Optional[int] = Query(default=None),
 ) -> JSONResponse:
+    is_player_req = (client == "player") or (pos is not None or dur is not None)
     if client == "player":
         dock_state.record_player_heartbeat(armed=bool(armed))
     elif pos is not None or dur is not None:
         dock_state.record_player_heartbeat(armed=True)
     else:
         dock_state.record_remote_heartbeat()
-    if pos is not None or dur is not None:
+
+    if (pos is not None or dur is not None) and cast_manager.is_web_enabled():
         dock_state.update_player_telemetry(pos=pos, dur=dur, ver=ver)
-    return JSONResponse(content=dock_state.get_state(), headers=NO_CACHE_HEADERS)
+
+    state = dock_state.get_state()
+    # Park /player silently in keep-alive ONLY when Web Player output is unticked!
+    if is_player_req and not cast_manager.is_web_enabled():
+        state = {
+            **state,
+            "status": "idle",
+            "is_playing": False,
+            "stream_url": "",
+        }
+    return JSONResponse(content=state, headers=NO_CACHE_HEADERS)
+
+
+@app.get("/api/cast/devices")
+async def get_cast_devices() -> JSONResponse:
+    return JSONResponse(content=cast_manager.get_devices_info(), headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/cast/scan")
+async def scan_cast_devices() -> JSONResponse:
+    started = cast_manager.scan_async(timeout=3.5)
+    info = cast_manager.get_devices_info()
+    info["scan_started"] = started
+    return JSONResponse(content=info, headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/cast/toggle")
+async def toggle_cast_output(req: CastToggleRequest) -> JSONResponse:
+    info = await asyncio.to_thread(cast_manager.toggle_output, req.target, req.enabled)
+    return JSONResponse(content={**info, "state": dock_state.get_state()}, headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/cast/select")
+async def select_cast_output(req: CastSelectRequest) -> JSONResponse:
+    info = await asyncio.to_thread(cast_manager.select_output, req.target)
+    return JSONResponse(content={**info, "state": dock_state.get_state()}, headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/cast/volume")
+async def set_cast_volume(req: CastVolumeRequest) -> JSONResponse:
+    res = await asyncio.to_thread(cast_manager.set_volume, req.level, req.target)
+    return JSONResponse(content={**res, "active_output": cast_manager.get_active_output()}, headers=NO_CACHE_HEADERS)
 
 
 @app.post("/api/command")
@@ -4394,6 +5017,143 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     color: #fcd34d;
     border-color: rgba(245, 158, 11, 0.45);
   }
+  .output-pill {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 4px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .output-pill.cast-on {
+    background: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
+    border-color: rgba(56, 189, 248, 0.48);
+  }
+  .cast-vol-row {
+    max-width: 760px;
+    margin: 6px auto 0;
+    display: none;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    background: rgba(56, 189, 248, 0.09);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+  }
+  .cast-vol-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #7dd3fc;
+    white-space: nowrap;
+  }
+  .cast-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(0, 0, 0, 0.72);
+    backdrop-filter: blur(6px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .cast-modal-backdrop.open {
+    display: flex;
+  }
+  .cast-modal {
+    width: 100%;
+    max-width: 390px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+  }
+  .cast-modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .cast-modal-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .cast-dev-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .cast-dev-btn {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .cast-dev-btn.active {
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+    color: #e0f2fe;
+  }
+  .cast-check {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1.5px solid var(--border);
+    background: rgba(0, 0, 0, 0.4);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 800;
+    color: transparent;
+    flex-shrink: 0;
+  }
+  .cast-dev-btn.active .cast-check {
+    border-color: #38bdf8;
+    background: #0284c7;
+    color: #ffffff;
+  }
+  .cast-dev-vol-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px 8px;
+    margin-top: -4px;
+    border-radius: 0 0 10px 10px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-top: none;
+    font-size: 11px;
+    color: #7dd3fc;
+  }
+  .cast-dev-vol-inline input[type="range"] {
+    flex: 1;
+    accent-color: #38bdf8;
+  }
+  .cast-dev-sub {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-top: 2px;
+  }
   .dock-warn-banner {
     max-width: 760px;
     margin: 0 auto 8px;
@@ -5020,11 +5780,25 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       </span>
     </div>
     <div class="header-badges">
+      <button id="btnRemoteOutput" class="output-pill" type="button" onclick="openRemoteCastModal()">&#128266; Dock &#9662;</button>
       <span id="dockLinkPill" class="dock-link-pill">&#9888; Dock Offline</span>
       <span id="dockStatusBadge" class="status-badge">IDLE</span>
     </div>
   </div>
 </header>
+
+<div id="castModalBackdrop" class="cast-modal-backdrop" onclick="if(event.target===this) closeRemoteCastModal()">
+  <div class="cast-modal">
+    <div class="cast-modal-head">
+      <span class="cast-modal-title">&#128225; Audio Output Target</span>
+      <div style="display:flex;gap:6px;">
+        <button id="btnRemoteCastScan" class="btn btn-sm" type="button" onclick="scanRemoteCast()">&#8635; Scan</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="closeRemoteCastModal()">&#10005;</button>
+      </div>
+    </div>
+    <div id="remoteCastList" class="cast-dev-list"></div>
+  </div>
+</div>
 
 <div id="toast" class="toast"></div>
 
@@ -5128,6 +5902,11 @@ REMOTE_HTML = r"""<!DOCTYPE html>
       <button class="btn btn-ghost" type="button" onclick="sendCmd({ action: 'stop' })">Stop</button>
     </div>
   </div>
+  <div id="castVolRow" class="cast-vol-row">
+    <span class="cast-vol-label">&#128266; Cast Vol</span>
+    <input id="castVolSlider" class="seek-slider" type="range" min="0" max="100" step="1" value="50">
+    <span id="castVolText" class="time-text">50%</span>
+  </div>
   <div id="seekRow" class="np-seek-row">
     <span id="timeCurrent" class="time-text">0:00</span>
     <input id="seekSlider" class="seek-slider" type="range" min="0" max="100" step="0.5" value="0" disabled>
@@ -5142,6 +5921,216 @@ REMOTE_HTML = r"""<!DOCTYPE html>
   let savedVersionId = -1;
   let isDragging = false;
   let seekLockUntil = 0;
+  let isCastVolDragging = false;
+  let castVolLockUntil = 0;
+
+  (function initCastVolumeSlider() {
+    const slider = document.getElementById("castVolSlider");
+    const txt = document.getElementById("castVolText");
+    if (!slider) return;
+    const startD = () => { isCastVolDragging = true; };
+    const endD = () => { setTimeout(() => { isCastVolDragging = false; }, 120); };
+    slider.addEventListener("pointerdown", startD);
+    slider.addEventListener("touchstart", startD, { passive: true });
+    slider.addEventListener("mousedown", startD);
+    slider.addEventListener("pointercancel", endD);
+    slider.addEventListener("touchend", endD, { passive: true });
+    slider.addEventListener("input", () => {
+      isCastVolDragging = true;
+      if (txt) txt.textContent = `${slider.value}%`;
+    });
+    slider.addEventListener("change", async () => {
+      isCastVolDragging = false;
+      castVolLockUntil = Date.now() + 2000;
+      const lvl = Math.max(0, Math.min(1, parseFloat(slider.value) / 100));
+      try {
+        await fetch("/api/cast/volume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ level: lvl })
+        });
+      } catch (e) {
+        showToast("Cast volume failed");
+      }
+    });
+  })();
+
+  let remoteCastScanTimer = null;
+  let remoteWaitingScanFinish = false;
+
+  async function refreshRemoteCastList() {
+    const list = document.getElementById("remoteCastList");
+    if (!list) return;
+    clearTimeout(remoteCastScanTimer);
+    try {
+      const res = await fetch("/api/cast/devices?_=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const webOn = data.web_enabled !== false;
+      const scanBtn = document.getElementById("btnRemoteCastScan");
+      if (scanBtn) {
+        scanBtn.disabled = !!data.scanning;
+        scanBtn.innerHTML = data.scanning ? "Scanning..." : "&#8635; Scan";
+      }
+      list.innerHTML = "";
+      const webBtn = document.createElement("button");
+      webBtn.type = "button";
+      webBtn.className = "cast-dev-btn" + (webOn ? " active" : "");
+      webBtn.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="cast-check">&#10003;</span><div><div>&#128266; Web Player (30-Pin Dock)</div><div class="cast-dev-sub">iPhone 4s / Safari /player</div></div></div>`;
+      webBtn.onclick = () => toggleRemoteOutput("web", !webOn);
+      list.appendChild(webBtn);
+
+      if (!data.available) {
+        const note = document.createElement("div");
+        note.className = "empty";
+        note.style.padding = "12px";
+        note.textContent = "pychromecast not installed on host server.";
+        list.appendChild(note);
+        return;
+      }
+
+      const devs = data.devices || [];
+      if (!devs.length) {
+        const note = document.createElement("div");
+        note.className = "empty";
+        note.style.padding = "12px";
+        note.textContent = data.scanning ? "Scanning LAN for Google Cast speakers..." : "No Google Cast speakers found. Tap Scan.";
+        list.appendChild(note);
+      } else {
+        devs.forEach((d) => {
+          const isOn = !!d.enabled;
+          const wrap = document.createElement("div");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "cast-dev-btn" + (isOn ? " active" : "");
+          if (isOn) btn.style.borderRadius = "10px 10px 0 0";
+          btn.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="cast-check">&#10003;</span><div><div>&#128225; ${escapeHtml(d.name)}</div><div class="cast-dev-sub">${escapeHtml(d.model_name)} &middot; ${escapeHtml(d.host)}</div></div></div>`;
+          btn.onclick = () => toggleRemoteOutput(d.uuid, !isOn, d.name);
+          wrap.appendChild(btn);
+
+          if (isOn) {
+            const volDiv = document.createElement("div");
+            volDiv.className = "cast-dev-vol-inline";
+            const pct = Math.round((typeof d.volume === "number" ? d.volume : 0.5) * 100);
+            volDiv.innerHTML = `<span>Vol</span><input type="range" min="0" max="100" step="1" value="${pct}"><span style="min-width:30px;text-align:right;">${pct}%</span>`;
+            const sl = volDiv.querySelector("input");
+            const lbl = volDiv.querySelectorAll("span")[1];
+            sl.oninput = () => { lbl.textContent = `${sl.value}%`; };
+            sl.onchange = () => setCastSpeakerVol(d.uuid, parseFloat(sl.value) / 100);
+            wrap.appendChild(volDiv);
+          }
+          list.appendChild(wrap);
+        });
+      }
+
+      const tipNote = document.createElement("div");
+      tipNote.className = "cast-dev-sub";
+      tipNote.style.padding = "4px 2px 0";
+      tipNote.textContent = "Tick multiple outputs for multi-zone broadcast (use Google Home Speaker Groups for same-room sync).";
+      list.appendChild(tipNote);
+
+      const metaNote = document.createElement("div");
+      metaNote.className = "cast-dev-sub";
+      metaNote.style.textAlign = "right";
+      metaNote.style.padding = "2px 4px 0";
+      if (data.scanning) {
+        metaNote.textContent = "Scanning LAN (~3.5s)...";
+        remoteCastScanTimer = setTimeout(refreshRemoteCastList, 800);
+      } else {
+        const tStr = data.last_scan_at ? new Date(data.last_scan_at).toLocaleTimeString() : "";
+        metaNote.textContent = `Active: ${data.output_summary || "Web Dock"} · Found ${devs.length} Cast${tStr ? " · " + tStr : ""}`;
+        if (remoteWaitingScanFinish) {
+          remoteWaitingScanFinish = false;
+          showToast(devs.length ? `Found ${devs.length} Cast speaker(s): ${devs[0].name}` : "No Cast speakers found on LAN");
+        }
+      }
+      list.appendChild(metaNote);
+    } catch (e) {
+      list.innerHTML = '<div class="empty">Unable to load Cast devices.</div>';
+    }
+  }
+
+  async function setCastSpeakerVol(uuid, level) {
+    try {
+      await fetch("/api/cast/volume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: uuid, level: Math.max(0, Math.min(1, level)) })
+      });
+    } catch (e) {
+      showToast("Volume update failed");
+    }
+  }
+
+  async function toggleRemoteOutput(target, enabled, label) {
+    showToast(enabled ? `Enabling ${label || (target === "web" ? "Web Dock" : "Cast")}...` : `Disabling ${label || (target === "web" ? "Web Dock" : "Cast")}...`);
+    try {
+      const res = await fetch("/api/cast/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target, enabled })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || "Failed to toggle output");
+        return;
+      }
+      if (data.state) renderState(data.state);
+      refreshRemoteCastList();
+      showToast(`Output: ${data.output_summary || "Updated"}`);
+    } catch (e) {
+      showToast("Connection error");
+    }
+  }
+
+  function openRemoteCastModal() {
+    document.getElementById("castModalBackdrop").classList.add("open");
+    refreshRemoteCastList();
+  }
+
+  function closeRemoteCastModal() {
+    clearTimeout(remoteCastScanTimer);
+    remoteWaitingScanFinish = false;
+    document.getElementById("castModalBackdrop").classList.remove("open");
+  }
+
+  async function scanRemoteCast() {
+    const scanBtn = document.getElementById("btnRemoteCastScan");
+    if (scanBtn) {
+      scanBtn.disabled = true;
+      scanBtn.textContent = "Scanning...";
+    }
+    remoteWaitingScanFinish = true;
+    try {
+      await fetch("/api/cast/scan", { method: "POST" });
+      showToast("Scanning LAN for Cast speakers...");
+      refreshRemoteCastList();
+    } catch (e) {
+      remoteWaitingScanFinish = false;
+      showToast("Cast scan failed");
+    }
+  }
+
+  async function selectRemoteOutput(target) {
+    showToast(target === "web" ? "Switching to Web Dock..." : "Connecting to Cast speaker...");
+    try {
+      const res = await fetch("/api/cast/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || "Failed to switch output");
+        return;
+      }
+      if (data.state) renderState(data.state);
+      closeRemoteCastModal();
+      showToast(target === "web" ? "Output: Web Player (Dock)" : `Output: ${data.active_name || "Google Cast"}`);
+    } catch (e) {
+      showToast("Connection error");
+    }
+  }
 
   function formatTime(sec) {
     if (typeof sec !== "number" || !isFinite(sec) || sec < 0) return "0:00";
@@ -5511,24 +6500,57 @@ REMOTE_HTML = r"""<!DOCTYPE html>
     const badge = document.getElementById("dockStatusBadge");
     const dockLinkPill = document.getElementById("dockLinkPill");
     const dockWarnBanner = document.getElementById("dockWarnBanner");
+    const btnRemoteOutput = document.getElementById("btnRemoteOutput");
+    const castVolRow = document.getElementById("castVolRow");
+    const castVolSlider = document.getElementById("castVolSlider");
+    const castVolText = document.getElementById("castVolText");
     const serverPill = document.getElementById("serverHealthPill");
     const npLabel = document.getElementById("npLabel");
+    const activeCastList = Array.isArray(state.active_cast_devices) ? state.active_cast_devices : [];
+    const isCastMode = activeCastList.length > 0;
+    const isWebOn = state.web_enabled !== false;
+
+    if (btnRemoteOutput) {
+      btnRemoteOutput.classList.toggle("cast-on", isCastMode);
+      const summary = state.output_summary || (isCastMode ? (state.cast_name || "Cast") : "Dock");
+      btnRemoteOutput.innerHTML = isCastMode
+        ? `&#128225; ${escapeHtml(summary.slice(0, 15))} &#9662;`
+        : `&#128266; ${escapeHtml(summary.slice(0, 14))} &#9662;`;
+    }
+    if (castVolRow) {
+      castVolRow.style.display = isCastMode ? "flex" : "none";
+      const lbl = castVolRow.querySelector(".cast-vol-label");
+      if (lbl) lbl.innerHTML = activeCastList.length > 1 ? `&#128266; All Cast (${activeCastList.length})` : "&#128266; Cast Vol";
+      if (isCastMode && castVolSlider && !isCastVolDragging && Date.now() >= castVolLockUntil && typeof state.cast_volume === "number") {
+        const pct = Math.round(state.cast_volume * 100);
+        castVolSlider.value = String(pct);
+        if (castVolText) castVolText.textContent = `${pct}%`;
+      }
+    }
 
     if (dockLinkPill) {
       dockLinkPill.classList.remove("online", "unarmed");
-      if (state.player_online && state.player_armed) {
+      if (isCastMode && !isWebOn) {
         dockLinkPill.classList.add("online");
-        dockLinkPill.innerHTML = "&#9679; iPhone 4s";
+        dockLinkPill.innerHTML = `&#9679; Cast (${activeCastList.length})`;
+      } else if (state.player_online && state.player_armed) {
+        dockLinkPill.classList.add("online");
+        dockLinkPill.innerHTML = isCastMode ? `&#9679; Dock + ${activeCastList.length}` : "&#9679; iPhone 4s";
       } else if (state.player_online) {
         dockLinkPill.classList.add("unarmed");
         dockLinkPill.innerHTML = "&#9888; Tap Arm";
+      } else if (isCastMode) {
+        dockLinkPill.classList.add("online");
+        dockLinkPill.innerHTML = `&#9679; Cast (${activeCastList.length})`;
       } else {
         dockLinkPill.innerHTML = "&#9888; Dock Offline";
       }
     }
     if (dockWarnBanner) {
       dockWarnBanner.classList.remove("offline");
-      if (!state.player_online && state.current_track && (state.status === "playing" || state.status === "buffering")) {
+      if (!isWebOn) {
+        dockWarnBanner.style.display = "none";
+      } else if (!state.player_online && state.current_track && (state.status === "playing" || state.status === "buffering")) {
         dockWarnBanner.classList.add("offline");
         dockWarnBanner.style.display = "block";
         dockWarnBanner.innerHTML = "&#9888; iPhone 4s ขาดการเชื่อมต่อ &mdash; เปิดหน้า /player บน iPhone 4s แล้วกด TAP TO ARM DOCK";
@@ -6160,6 +7182,125 @@ DISPLAY_HTML = r"""<!DOCTYPE html>
   }
   .hw-btn:active {
     transform: scale(0.97);
+  }
+  .hw-btn.cast-active {
+    color: #7dd3fc;
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .disp-cast-popover {
+    position: absolute;
+    top: 56px;
+    right: 24px;
+    z-index: 70;
+    width: 310px;
+    background: rgba(16, 18, 23, 0.98);
+    border: 1px solid var(--gold-dim);
+    border-radius: 12px;
+    padding: 12px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.78);
+    display: none;
+  }
+  .disp-cast-popover.open {
+    display: block;
+  }
+  .disp-cast-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    color: var(--gold);
+    text-transform: uppercase;
+  }
+  .disp-cast-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .disp-cast-item {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .disp-cast-item:hover {
+    border-color: var(--gold-dim);
+    background: rgba(214, 179, 110, 0.12);
+  }
+  .disp-cast-item.active {
+    border-color: rgba(56, 189, 248, 0.6);
+    background: rgba(56, 189, 248, 0.14);
+    color: #e0f2fe;
+  }
+  .disp-cast-check {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid rgba(255, 255, 255, 0.25);
+    background: rgba(0, 0, 0, 0.45);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    color: transparent;
+    flex-shrink: 0;
+  }
+  .disp-cast-item.active .disp-cast-check {
+    border-color: #38bdf8;
+    background: #0284c7;
+    color: #ffffff;
+  }
+  .disp-cast-vol-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px 7px;
+    margin-top: -4px;
+    border-radius: 0 0 8px 8px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-top: none;
+    font-size: 10px;
+    color: #7dd3fc;
+  }
+  .disp-cast-vol-inline input[type="range"] {
+    flex: 1;
+    accent-color: #38bdf8;
+  }
+  .disp-cast-sub {
+    font-size: 10px;
+    color: var(--muted);
+    font-weight: 500;
+    margin-top: 2px;
+  }
+  .disp-cast-vol-box {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid var(--gold-faint);
+    display: none;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: #7dd3fc;
+  }
+  .disp-cast-vol-box input[type="range"] {
+    flex: 1;
+    accent-color: #38bdf8;
+    cursor: pointer;
   }
   .viz-panel {
     display: none;
@@ -6930,10 +8071,27 @@ DISPLAY_HTML = r"""<!DOCTYPE html>
         <span id="pillNorm" class="hw-pill norm">NORM -14 LUFS</span>
         <span id="pillDock" class="hw-pill offline">&#9679; DOCK OFFLINE</span>
         <span id="pillRepeat" class="hw-pill repeat">REPEAT 1</span>
+        <button id="btnDispOutput" class="hw-btn" type="button" onclick="toggleDisplayCastMenu()">&#128266; DOCK / WEB &#9662;</button>
         <button id="btnVizMode" class="hw-btn" type="button" onclick="cycleVizMode()">&#x1F39B; ANALOG VU</button>
         <button id="btnFullscreen" class="hw-btn" type="button" onclick="toggleFullscreen()">&#x26F6; FULLSCREEN</button>
       </div>
     </header>
+
+    <div id="dispCastPopover" class="disp-cast-popover">
+      <div class="disp-cast-head">
+        <span>&#128225; AUDIO OUTPUT</span>
+        <div style="display:flex;gap:5px;">
+          <button id="btnDispCastScan" class="hw-btn" type="button" style="padding:3px 8px;font-size:10px;" onclick="scanDisplayCast()">&#8635; SCAN</button>
+          <button class="hw-btn" type="button" style="padding:3px 7px;font-size:10px;" onclick="closeDisplayCastMenu()">&#10005;</button>
+        </div>
+      </div>
+      <div id="dispCastList" class="disp-cast-list"></div>
+      <div id="dispCastVolBox" class="disp-cast-vol-box">
+        <span>VOL</span>
+        <input id="dispCastVolSlider" type="range" min="0" max="100" step="1" value="50">
+        <span id="dispCastVolPct" style="min-width:30px;text-align:right;">50%</span>
+      </div>
+    </div>
 
     <main class="deck-stage">
       <section class="art-column">
@@ -7735,6 +8893,29 @@ DISPLAY_HTML = r"""<!DOCTYPE html>
     const pillNorm = document.getElementById("pillNorm");
     const pillDock = document.getElementById("pillDock");
     const pillRepeat = document.getElementById("pillRepeat");
+    const btnDispOutput = document.getElementById("btnDispOutput");
+    const activeCastList = Array.isArray(state.active_cast_devices) ? state.active_cast_devices : [];
+    const isCastMode = activeCastList.length > 0;
+    const isWebOn = state.web_enabled !== false;
+
+    if (btnDispOutput) {
+      btnDispOutput.classList.toggle("cast-active", isCastMode);
+      const summary = (state.output_summary || (isCastMode ? (state.cast_name || "CAST") : "DOCK / WEB")).toUpperCase();
+      btnDispOutput.innerHTML = isCastMode
+        ? `&#128225; ${escapeDisplayHtml(summary.slice(0, 18))} &#9662;`
+        : `&#128266; ${escapeDisplayHtml(summary.slice(0, 14))} &#9662;`;
+    }
+    const dispVolBox = document.getElementById("dispCastVolBox");
+    const dispVolSlider = document.getElementById("dispCastVolSlider");
+    const dispVolPct = document.getElementById("dispCastVolPct");
+    if (dispVolBox) {
+      dispVolBox.style.display = activeCastList.length > 1 ? "flex" : "none";
+      if (activeCastList.length > 1 && dispVolSlider && !isDispCastVolDragging && typeof state.cast_volume === "number") {
+        const pct = Math.round(state.cast_volume * 100);
+        dispVolSlider.value = String(pct);
+        if (dispVolPct) dispVolPct.textContent = `${pct}%`;
+      }
+    }
     const caption = document.getElementById("stateCaption");
     const titleEl = document.getElementById("trackTitle");
     const artistEl = document.getElementById("trackArtist");
@@ -7809,7 +8990,10 @@ DISPLAY_HTML = r"""<!DOCTYPE html>
     }
 
     pillDock.className = "hw-pill";
-    if (state.player_online && state.player_armed) {
+    if (isCastMode) {
+      pillDock.classList.add("armed");
+      pillDock.innerHTML = "&#9679; CAST READY";
+    } else if (state.player_online && state.player_armed) {
       pillDock.classList.add("armed");
       pillDock.innerHTML = "&#9679; DOCK ARMED";
     } else if (state.player_online) {
@@ -8118,6 +9302,206 @@ DISPLAY_HTML = r"""<!DOCTYPE html>
       btn.disabled = false;
     }
   };
+
+  let isDispCastVolDragging = false;
+  (function initDispCastVol() {
+    const sl = document.getElementById("dispCastVolSlider");
+    const pct = document.getElementById("dispCastVolPct");
+    if (!sl) return;
+    sl.addEventListener("input", () => {
+      isDispCastVolDragging = true;
+      if (pct) pct.textContent = `${sl.value}%`;
+    });
+    sl.addEventListener("change", async () => {
+      isDispCastVolDragging = false;
+      const level = Math.max(0, Math.min(1, parseFloat(sl.value) / 100));
+      try {
+        await fetch("/api/cast/volume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ level })
+        });
+        showHud(`CAST VOL ${sl.value}%`);
+      } catch (e) {
+        showHud("VOLUME FAILED");
+      }
+    });
+  })();
+
+  let dispCastScanTimer = null;
+  let dispWaitingScanFinish = false;
+
+  async function refreshDisplayCastList() {
+    const list = document.getElementById("dispCastList");
+    const scanBtn = document.getElementById("btnDispCastScan");
+    if (!list) return;
+    clearTimeout(dispCastScanTimer);
+    try {
+      const res = await fetch("/api/cast/devices?_=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const webOn = data.web_enabled !== false;
+      if (scanBtn) {
+        scanBtn.disabled = !!data.scanning;
+        scanBtn.innerHTML = data.scanning ? "SCAN..." : "&#8635; SCAN";
+      }
+      list.innerHTML = "";
+      const webItem = document.createElement("button");
+      webItem.type = "button";
+      webItem.className = "disp-cast-item" + (webOn ? " active" : "");
+      webItem.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="disp-cast-check">&#10003;</span><div><div>&#128266; Web Player (30-Pin Dock)</div><div class="disp-cast-sub">iPhone 4s / Safari /player</div></div></div>`;
+      webItem.onclick = () => toggleDisplayOutput("web", !webOn, "Web Dock");
+      list.appendChild(webItem);
+
+      const devs = data.devices || [];
+      if (!devs.length) {
+        const msg = document.createElement("div");
+        msg.className = "disp-cast-sub";
+        msg.style.padding = "8px 4px";
+        msg.textContent = data.scanning ? "Scanning LAN for Google Cast..." : "No Cast speakers found. Click SCAN.";
+        list.appendChild(msg);
+      } else {
+        devs.forEach((d) => {
+          const isOn = !!d.enabled;
+          const wrap = document.createElement("div");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "disp-cast-item" + (isOn ? " active" : "");
+          if (isOn) btn.style.borderRadius = "8px 8px 0 0";
+          btn.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="disp-cast-check">&#10003;</span><div><div>&#128225; ${escapeDisplayHtml(d.name)}</div><div class="disp-cast-sub">${escapeDisplayHtml(d.model_name)} &middot; ${escapeDisplayHtml(d.host)}</div></div></div>`;
+          btn.onclick = () => toggleDisplayOutput(d.uuid, !isOn, d.name);
+          wrap.appendChild(btn);
+
+          if (isOn) {
+            const vBox = document.createElement("div");
+            vBox.className = "disp-cast-vol-inline";
+            const pct = Math.round((typeof d.volume === "number" ? d.volume : 0.5) * 100);
+            vBox.innerHTML = `<span>VOL</span><input type="range" min="0" max="100" step="1" value="${pct}"><span style="min-width:28px;text-align:right;">${pct}%</span>`;
+            const sl = vBox.querySelector("input");
+            const lbl = vBox.querySelectorAll("span")[1];
+            sl.oninput = () => { lbl.textContent = `${sl.value}%`; };
+            sl.onchange = async () => {
+              try {
+                await fetch("/api/cast/volume", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ target: d.uuid, level: Math.max(0, Math.min(1, parseFloat(sl.value) / 100)) })
+                });
+                showHud(`${d.name.slice(0, 14).toUpperCase()} VOL ${sl.value}%`);
+              } catch (err) {
+                showHud("VOLUME FAILED");
+              }
+            };
+            wrap.appendChild(vBox);
+          }
+          list.appendChild(wrap);
+        });
+      }
+
+      const tip = document.createElement("div");
+      tip.className = "disp-cast-sub";
+      tip.style.padding = "4px 2px 0";
+      tip.textContent = "Tick multiple speakers for multi-zone Wi-Fi broadcast.";
+      list.appendChild(tip);
+
+      const foot = document.createElement("div");
+      foot.className = "disp-cast-sub";
+      foot.style.textAlign = "right";
+      foot.style.padding = "2px 2px 0";
+      if (data.scanning) {
+        foot.textContent = "Scanning LAN (~3.5s)...";
+        dispCastScanTimer = setTimeout(refreshDisplayCastList, 800);
+      } else {
+        const tStr = data.last_scan_at ? new Date(data.last_scan_at).toLocaleTimeString() : "";
+        foot.textContent = `Active: ${data.output_summary || "Web Dock"} · ${devs.length} Cast${tStr ? " · " + tStr : ""}`;
+        if (dispWaitingScanFinish) {
+          dispWaitingScanFinish = false;
+          showHud(devs.length ? `FOUND ${devs.length}: ${devs[0].name.toUpperCase()}` : "NO CAST SPEAKERS FOUND");
+        }
+      }
+      list.appendChild(foot);
+    } catch (e) {
+      list.innerHTML = '<div class="disp-cast-sub">Unable to load Cast devices.</div>';
+    }
+  }
+
+  async function toggleDisplayOutput(target, enabled, label) {
+    showHud(enabled ? `ENABLING ${(label || "OUTPUT").toUpperCase()}...` : `DISABLING ${(label || "OUTPUT").toUpperCase()}...`);
+    try {
+      const res = await fetch("/api/cast/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target, enabled })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showHud(data.detail || "OUTPUT TOGGLE FAILED");
+        return;
+      }
+      if (data.state) {
+        lastState = data.state;
+        lastPollPerf = performance.now();
+        renderTelemetry(lastState);
+      }
+      refreshDisplayCastList();
+      showHud(`OUTPUT: ${(data.output_summary || "UPDATED").toUpperCase()}`);
+    } catch (e) {
+      showHud("SERVER OFFLINE");
+    }
+  }
+
+  window.toggleDisplayCastMenu = function () {
+    const pop = document.getElementById("dispCastPopover");
+    if (!pop) return;
+    const willOpen = !pop.classList.contains("open");
+    pop.classList.toggle("open", willOpen);
+    if (willOpen) refreshDisplayCastList();
+    else clearTimeout(dispCastScanTimer);
+  };
+
+  window.closeDisplayCastMenu = function () {
+    clearTimeout(dispCastScanTimer);
+    dispWaitingScanFinish = false;
+    const pop = document.getElementById("dispCastPopover");
+    if (pop) pop.classList.remove("open");
+  };
+
+  window.scanDisplayCast = async function () {
+    dispWaitingScanFinish = true;
+    try {
+      await fetch("/api/cast/scan", { method: "POST" });
+      showHud("SCANNING CAST SPEAKERS...");
+      refreshDisplayCastList();
+    } catch (e) {
+      dispWaitingScanFinish = false;
+      showHud("SCAN FAILED");
+    }
+  };
+
+  async function selectDisplayOutput(target) {
+    showHud(target === "web" ? "SWITCHING TO DOCK..." : "CONNECTING CAST...");
+    try {
+      const res = await fetch("/api/cast/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showHud(data.detail || "CAST CONNECT FAILED");
+        return;
+      }
+      if (data.state) {
+        lastState = data.state;
+        lastPollPerf = performance.now();
+        renderTelemetry(lastState);
+      }
+      closeDisplayCastMenu();
+      showHud(target === "web" ? "OUTPUT: WEB DOCK" : `CAST: ${(data.active_name || "SPEAKER").toUpperCase()}`);
+    } catch (e) {
+      showHud("SERVER OFFLINE");
+    }
+  }
 
   window.submitQuickAdd = async function (event) {
     if (event) event.preventDefault();

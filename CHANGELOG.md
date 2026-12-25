@@ -2,6 +2,28 @@
 
 All notable changes to **30-Pin Wi-Fi Dock Streamer (Legacy iOS Audio Bridge)** are documented in this file.
 
+## [1.6.0] — 2026-12-26 — Multi-Zone Google Cast Broadcasting, Per-Zone Volume & Display Transport Polish
+
+### Added
+- **Multi-Zone Wi-Fi Broadcasting (`CastManager` with Optional `pychromecast`):**
+  - Supports ticking any combination of **Web Player (30-Pin Dock)** + **1 or more Google Cast speakers** (e.g., Audio Pro C5 MKII, Google Home Speaker Groups, Nest Audio) simultaneously via checkbox UI on both `/remote` and `/display`.
+  - Uses modern non-deprecated `pychromecast` v14 `CastBrowser` + `Zeroconf` in a non-blocking background thread (`3.5s` auto-discovery on startup & manual `↻ Scan` with live 800ms UI polling) and direct TCP connection via `get_chromecast_from_host` (~0.25s connect time).
+  - Graceful optional import (`pychromecast>=14.0.0` added to `requirements.txt`): runs normally in Web Dock mode even if `pychromecast` is not installed.
+  - **Cast API Endpoints:**
+    - `GET /api/cast/devices` — Lists discovered Cast speakers, `web_enabled`, per-speaker `enabled`/`volume`, `output_summary`, and `last_scan_at`.
+    - `POST /api/cast/scan` — Triggers non-blocking LAN mDNS scan.
+    - `POST /api/cast/toggle` — Independently enables/disables `"web"` or any `"<cast_uuid>"` (joining live playback mid-track when ticked ON).
+    - `POST /api/cast/select` — Legacy exclusive-output switcher.
+    - `POST /api/cast/volume` — Controls individual Cast speaker volume (`target: uuid`) or Master Cast volume across all active Cast outputs.
+  - **Parallel Fan-Out & Live Display Sync:** Broadcasts direct LAN WAV (`audio/wav`) or HLS (`application/x-mpegURL`) URLs + track metadata/thumbnails in parallel to all ticked speakers, forwards `Play/Pause`, `Next`, `Stop`, and `Seek`, syncs `current_time` so `/display` VU/VFD meters stay locked to Cast playback, and auto-advances queues on `IDLE / FINISHED`.
+- **Save (`↓`) & Repeat (`↻`) Symbol Buttons on `/display`:**
+  - Added inline **One-Tap Save (`↓` → emerald `✓`)** and **Repeat Track (`↻`)** icon buttons alongside `▶/❚❚` and `⏭` right beside the interactive amber Seek Bar on `/display`.
+
+### Verified Invariants
+- `/player` (`PLAYER_HTML`, Strict ES5 + Legacy CSS, `silence.wav` keep-alive, HTTP 206 & HLS router) remained **100% byte-for-byte untouched** — when Web Player is unticked, `/api/state` transparently parks `/player` in silent keep-alive without modifying a single byte of `/player`.
+
+---
+
 ## [1.5.0] — 2026-12-25 — Vintage Analog Hi-Fi Deck Display (`/display`), 3-Mode Visualizers, Quick Add & 3-Mode Volume Normalization
 
 ### Added

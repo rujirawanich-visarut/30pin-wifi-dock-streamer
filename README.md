@@ -175,7 +175,18 @@ Want a classic '80s–'90s stereo faceplate sitting on your **desk laptop, table
 - **3 Switchable Live Visualizers (`V` key):** Toggle between **Dual Warm-Amber Analog VU Meters** (driven by real 10 Hz Stereo L/R RMS & 60 fps needle ballistics + `PEAK` LEDs), a **'90s 18-Bar VFD Spectrum Analyzer**, or **Floating Notes & Warm Particles**.
 - **Album Art & Live Audio Badges:** Shows album cover art (or a spinning vinyl fallback) alongside hardware-style status LEDs (`PCM 16-BIT / 44.1 KHZ`, `NORM -14 LUFS` / `BIT-PERFECT`, and `● DOCK ARMED`).
 - **Quick Add & Suggested Next:** Type any song or link into the top bar to play next immediately (automatically checks your local lossless library first before YouTube), or tap `+` on the **Suggested Next** strip to queue related tracks in one click.
-- **Full Deck Control & Shortcuts:** Scrub the amber timeline, play/pause (`Space`), skip (`→`), save tracks, or go Fullscreen (`F`) with built-in screen Wake Lock.
+- **Full Deck Control & Shortcuts:** Scrub the amber timeline, play/pause (`Space`), skip (`→`), save tracks (`↓`), repeat (`↻`), or go Fullscreen (`F`) with built-in screen Wake Lock.
+
+---
+
+## 📡 Multi-Zone Wi-Fi Speaker Broadcaster (`v1.6.0`)
+
+Beyond your docked **iPhone 4s** or **Android `/player`**, the server can also act as a **local-network audio broadcaster**—streaming the exact same CD-quality WAV or HLS audio simultaneously to other **Google Cast–compatible Wi-Fi speakers** on your home Wi-Fi (such as **Audio Pro C5 MKII**, **Nest Audio**, **Chromecast Audio**, or **Google Home Speaker Groups**):
+
+- **Pick Any Combination of Outputs:** Tick or untick **Web Player (30-Pin Dock)** plus **one or more Wi-Fi Cast speakers** right from `/remote` or `/display`, with independent per-zone volume sliders and a Master Cast volume control. Newly ticked speakers join playback mid-track automatically.
+- **Perfect for Separated Zones:** Placing speakers in distinct areas—such as **Camping Zone A / Zone B / Lounge** or **Living Room / Kitchen / Patio**—works seamlessly because each zone hears only its own speaker while staying controlled from one playlist.
+- **Same-Room Placement Tip (Avoiding Slight Echo):** If you place a docked iPhone 4s and an individual Cast speaker right next to each other in the *same* room, each device buffers HTTP audio independently, which can create a slight echo/offset between them.
+  - **Pro Tip for Same-Room Cast Speakers:** Combine your Cast speakers into a **Speaker Group** inside the **Google Home** app first. Our server automatically discovers that Speaker Group as a single speaker and keeps them in tight, rock-solid sync!
 
 ---
 
@@ -271,7 +282,7 @@ After an abrupt power loss, you can safely clear leftover temporary files:
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, v1.3.0–v1.3.1 Rolling Queue Pre-Buffering & HLS Pipe Deadlock Fix, v1.4.0–v1.4.1 Smart Queue Pacing, `.opus` & Local Cache Lookup, and v1.5.0 Vintage Analog Hi-Fi Deck Display & 3-Mode Normalization).
+See [CHANGELOG.md](CHANGELOG.md) for the full version history (v1.1.0 Native HLS v3 fallback, v1.2.0 iOS 7 Keep-Alive & Dock Telemetry, v1.3.0–v1.3.1 Rolling Queue Pre-Buffering & HLS Pipe Deadlock Fix, v1.4.0–v1.4.1 Smart Queue Pacing, `.opus` & Local Cache Lookup, v1.5.0 Vintage Analog Hi-Fi Deck Display & 3-Mode Normalization, and v1.6.0 Multi-Zone Google Cast Broadcasting & Per-Zone Volume).
 
 ---
 
